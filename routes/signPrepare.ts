@@ -15,6 +15,12 @@ router.post('/', async (req: Request, res: Response) => {
   if (!session) return res.status(404).json({ error: 'Session not found or has expired' })
   if (session.status === 'signed') return res.status(409).json({ error: 'Document has already been signed' })
 
+    console.log("token:", token)
+    console.log("certificatePem:", certificatePem)
+    console.log("chainPems:", chainPems)
+    console.log("fullName:", fullName)
+    console.log("position:", position)
+    console.log("signatureImageBase64:", signatureImageBase64)
   try {
     const result = await preparePdfForClientSigning(
       session.docId, session.slotIndex, certificatePem,

@@ -17,6 +17,9 @@ async function notifyUploadServer(docId: string): Promise<void> {
   const sigDataPath   = path.join(PDFS_DIR, 'signed', `${docId}.sig.json`)
   const signedPdfPath = path.join(PDFS_DIR, 'signed', `${docId}.pdf`)
 
+  console.log('[notifyUploadServer] sigDataPath exists:', fs.existsSync(sigDataPath))
+  console.log('[notifyUploadServer] signedPdfPath exists:', fs.existsSync(signedPdfPath))
+
   if (!fs.existsSync(sigDataPath) || !fs.existsSync(signedPdfPath)) return
 
   // Fetch original filename so PATCH doesn't overwrite it with the docId
@@ -30,6 +33,7 @@ async function notifyUploadServer(docId: string): Promise<void> {
     if (metaRes.ok) {
       const meta = await metaRes.json() as any
       originalName = meta?.files?.[0]?.originalName ?? originalName
+      console.log('[notifyUploadServer] resolved originalName:', originalName)
     }
   } catch { /* keep fallback */ }
 
@@ -38,11 +42,21 @@ async function notifyUploadServer(docId: string): Promise<void> {
   const blob     = new Blob([fs.readFileSync(signedPdfPath)], { type: 'application/pdf' })
   formData.append('file', blob, originalName)
 
-  await fetch(`${UPLOAD_SERVER_URL}/file/${UPLOAD_MODULE}/${UPLOAD_FILEDB}/${docId}`, {
+  const patchUrl = `${UPLOAD_SERVER_URL}/file/${UPLOAD_MODULE}/${UPLOAD_FILEDB}/${docId}`
+  console.log('[notifyUploadServer] PATCHing to:', patchUrl)
+
+  const patchRes = await fetch(patchUrl, {
     method: 'PATCH',
     headers: { 'x-access-key': UPLOAD_ACCESS_KEY },
     body: formData,
   })
+  console.log('[notifyUploadServer] PATCH status:', patchRes.status)
+
+  // await fetch(`${UPLOAD_SERVER_URL}/file/${UPLOAD_MODULE}/${UPLOAD_FILEDB}/${docId}`, {
+  //   method: 'PATCH',
+  //   headers: { 'x-access-key': UPLOAD_ACCESS_KEY },
+  //   body: formData,
+  // })
 
   // Step 2: PATCH signers onto the same record — fileId = docId (same record now holds signed PDF)
   const raw          = JSON.parse(fs.readFileSync(sigDataPath, 'utf8'))
@@ -57,11 +71,18 @@ async function notifyUploadServer(docId: string): Promise<void> {
     files:    [{ fileId: docId, originalName: `${docId}-signed.pdf` }],
   }))
 
-  await fetch(`${UPLOAD_SERVER_URL}/file/${UPLOAD_MODULE}/${UPLOAD_FILEDB}/${docId}`, {
+  const signersPatchRes = await fetch(patchUrl, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json', 'x-access-key': UPLOAD_ACCESS_KEY },
     body: JSON.stringify({ signers }),
   })
+  console.log('[notifyUploadServer] signers PATCH status:', signersPatchRes.status)
+
+  // await fetch(`${UPLOAD_SERVER_URL}/file/${UPLOAD_MODULE}/${UPLOAD_FILEDB}/${docId}`, {
+  //   method: 'PATCH',
+  //   headers: { 'Content-Type': 'application/json', 'x-access-key': UPLOAD_ACCESS_KEY },
+  //   body: JSON.stringify({ signers }),
+  // })
 }
 
 const router = Router()
