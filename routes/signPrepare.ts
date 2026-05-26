@@ -25,6 +25,7 @@ router.post('/', async (req: Request, res: Response) => {
     const result = await preparePdfForClientSigning(
       session.docId, session.slotIndex, certificatePem,
       fullName, position, signatureImageBase64, chainPems,
+      session.module, session.fileds,
     )
 
     updateSession(token, {

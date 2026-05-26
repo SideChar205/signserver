@@ -21,6 +21,8 @@ router.get('/', async (req: Request, res: Response) => {
       docId:       e.docId,
       pdfTitle:    e.pdfTitle,
       docType:     e.docType,
+      module:      e.module,
+      fileds:      e.fileds,
       recipientId: e.recipientId ?? e.signer,
       status:      e.status,
       createdAt:   e.createdAt ?? e.date,
@@ -36,7 +38,7 @@ router.get('/', async (req: Request, res: Response) => {
 
 // POST /api/messages
 router.post('/', async (req: Request, res: Response) => {
-  const { docId, pdfTitle, recipientId, docType } = req.body
+  const { docId, pdfTitle, recipientId, docType, module, fileds } = req.body
   if (!docId || !pdfTitle || !recipientId) {
     return res.status(400).json({ error: 'docId, pdfTitle, and recipientId are required' })
   }
@@ -50,7 +52,7 @@ router.post('/', async (req: Request, res: Response) => {
     const rawToken = (await getPushToken(recipientId)) ?? ''
     const signerId = await addSignerToDocument({
       fileid: docId, title: resolvedTitle, signer: recipientId,
-      role: 'approver', rawToken, docType,
+      role: 'approver', rawToken, docType, module, fileds,
     })
 
     if (rawToken) {

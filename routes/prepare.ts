@@ -11,7 +11,9 @@ const router  = Router()
 const PDFS_DIR = process.env.PDFS_DIR || path.join(process.cwd(), 'pdfs')
 
 router.all('/', async (req: Request, res: Response) => {
-  const docId = (req.query.docId ?? req.body?.docId) as string | undefined
+  const docId   = (req.query.docId   ?? req.body?.docId)   as string | undefined
+  const module_ = (req.query.module  ?? req.body?.module)  as string | undefined
+  const fileds_ = (req.query.fileds  ?? req.body?.fileds)  as string | undefined
   if (!docId) return res.status(400).json({ error: 'docId query parameter is required' })
 
   try {
@@ -31,8 +33,8 @@ router.all('/', async (req: Request, res: Response) => {
     if (nextSlotIndex === -1) return res.json({ allSigned: true })
 
     const slot      = SIGNATURE_SLOTS[nextSlotIndex]
-    const docHash   = await getDocumentHash(docId)
-    const token     = createSession(docId, docHash, nextSlotIndex)
+    const docHash   = await getDocumentHash(docId, module_, fileds_)
+    const token     = createSession(docId, docHash, nextSlotIndex, undefined, module_, fileds_)
     const serverUrl = process.env.SERVER_URL || 'http://localhost:4000'
 
     const payload = JSON.stringify({ token, docHash, docId, serverUrl, pdfTitle })

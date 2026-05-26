@@ -12,12 +12,14 @@ const UPLOAD_SERVER_URL = process.env.UPLOAD_SERVER_URL || 'http://localhost:900
 const UPLOAD_MODULE     = process.env.UPLOAD_MODULE || 'pdfviewer'
 const UPLOAD_FILEDB     = process.env.UPLOAD_FILEDB || 'filedb'
 
-async function fetchOriginalPdf(docId: string): Promise<Buffer> {
-  const url = `${UPLOAD_SERVER_URL}/file/${UPLOAD_MODULE}/${UPLOAD_FILEDB}/${docId}`
+async function fetchOriginalPdf(docId: string, module_?: string | null, fileds_?: string | null): Promise<Buffer> {
+  const mod = module_ || UPLOAD_MODULE
+  const fld = fileds_ || UPLOAD_FILEDB
+  const url = `${UPLOAD_SERVER_URL}/file/${mod}/${fld}/${docId}`
   const res = await fetch(url, {
     headers: { 'x-access-key': process.env.UPLOAD_SERVER_ACCESS_KEY || '' },
   })
-  if (!res.ok) throw new Error(`Upload server returned ${res.status} for docId: ${docId}`)
+  if (!res.ok) throw new Error(`Upload server returned ${res.status} for docId: ${docId} (url: ${url})`)
   return Buffer.from(await res.arrayBuffer())
 }
 
@@ -38,8 +40,8 @@ export const TOTAL_SLOTS = SIGNATURE_SLOTS.length
 export const DEFAULT_PAGE_WIDTH  = 595
 export const DEFAULT_PAGE_HEIGHT = 842
 
-export async function getDocumentHash(docId: string): Promise<string> {
-  const pdfBytes = await fetchOriginalPdf(docId)
+export async function getDocumentHash(docId: string, module_?: string | null, fileds_?: string | null): Promise<string> {
+  const pdfBytes = await fetchOriginalPdf(docId, module_, fileds_)
   return crypto.createHash('sha256').update(pdfBytes).digest('hex')
 }
 
@@ -269,6 +271,8 @@ export async function preparePdfForClientSigning(
   position?: string | null,
   signatureImageBase64?: string | null,
   chainPems?: string[],
+  module_?: string | null,
+  fileds_?: string | null,
 ): Promise<PrepareForClientResult> {
   const sigDataPath = path.join(PDFS_DIR, 'signed', `${docId}.sig.json`)
   const slot = SIGNATURE_SLOTS[slotIndex]
@@ -279,7 +283,7 @@ export async function preparePdfForClientSigning(
   const signerOrg   = mobileCert.subject.getField('O')?.value  ?? ''
   const timestamp   = new Date().toISOString()
   const signingDate = new Date(timestamp)
-  const docHash     = await getDocumentHash(docId)
+  const docHash     = await getDocumentHash(docId, module_, fileds_)
   const displayName = fullName?.trim() || signerName
 
   let allSlotData: SlotSigData[] = []
@@ -297,7 +301,7 @@ export async function preparePdfForClientSigning(
     position: position?.trim() ?? '', signatureImage: signatureImageBase64 ?? null,
   })
 
-  const pdfBytes = await fetchOriginalPdf(docId)
+  const pdfBytes = await fetchOriginalPdf(docId, module_, fileds_)
   const pdfDoc   = await PDFDocument.load(pdfBytes)
   pdfDoc.setSubject('Digitally Signed Document')
   pdfDoc.setProducer('PDF Signing App')

@@ -39,6 +39,8 @@ export interface DocumentRecord {
   type: 'pdf'
   fileid: string
   docType?: string
+  module?: string
+  fileds?: string
   signers: SignerEntry[]
 }
 
@@ -75,6 +77,8 @@ export async function addSignerToDocument({
   role = 'approver',
   rawToken,
   docType,
+  module,
+  fileds,
   batchId,
   batchTitle,
 }: {
@@ -84,6 +88,8 @@ export async function addSignerToDocument({
   role?: string
   rawToken: string
   docType?: string
+  module?: string
+  fileds?: string
   batchId?: string
   batchTitle?: string
 }): Promise<string> {
@@ -104,15 +110,27 @@ export async function addSignerToDocument({
 
   await db.collection(COLLECTION).updateOne(
     { fileid },
-    { $setOnInsert: { title, type: 'pdf', fileid, ...(docType ? { docType } : {}) } },
+    { $setOnInsert: { title, type: 'pdf', fileid, ...(docType ? { docType } : {}), ...(module ? { module } : {}), ...(fileds ? { fileds } : {}) } },
     { upsert: true },
   )
 
-  // Update docType if provided and not already set
+  // Update docType/module/fileds if provided and not already set
   if (docType) {
     await db.collection(COLLECTION).updateOne(
       { fileid, docType: { $exists: false } },
       { $set: { docType } },
+    )
+  }
+  if (module) {
+    await db.collection(COLLECTION).updateOne(
+      { fileid, module: { $exists: false } },
+      { $set: { module } },
+    )
+  }
+  if (fileds) {
+    await db.collection(COLLECTION).updateOne(
+      { fileid, fileds: { $exists: false } },
+      { $set: { fileds } },
     )
   }
 
@@ -125,7 +143,7 @@ export async function addSignerToDocument({
 }
 
 export async function getSignerEntries(signer: string): Promise<
-  Array<SignerEntry & { docId: string; pdfTitle: string; docType?: string }>
+  Array<SignerEntry & { docId: string; pdfTitle: string; docType?: string; module?: string; fileds?: string }>
 > {
   const db = await getDb()
   const docs = await db
@@ -133,12 +151,12 @@ export async function getSignerEntries(signer: string): Promise<
     .find({ 'signers.recipientId': signer })
     .toArray()
 
-  const result: Array<SignerEntry & { docId: string; pdfTitle: string; docType?: string }> = []
+  const result: Array<SignerEntry & { docId: string; pdfTitle: string; docType?: string; module?: string; fileds?: string }> = []
 
   for (const doc of docs) {
     for (const s of (doc.signers ?? []) as SignerEntry[]) {
       if (s.recipientId === signer) {
-        result.push({ ...s, docId: doc.fileid, pdfTitle: doc.title, docType: doc.docType })
+        result.push({ ...s, docId: doc.fileid, pdfTitle: doc.title, docType: doc.docType, module: doc.module, fileds: doc.fileds })
       }
     }
   }

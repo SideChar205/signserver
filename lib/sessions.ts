@@ -16,6 +16,8 @@ interface Session {
   signingTimestamp: string | null
   pendingSlotDataJson: string | null
   position: string | null
+  module: string | null
+  fileds: string | null
 }
 
 const sessions = new Map<string, Session>()
@@ -25,6 +27,8 @@ export function createSession(
   docHash: string,
   slotIndex: number,
   qrCodeDataUrl?: string,
+  module_?: string,
+  fileds_?: string,
 ): string {
   const token = uuidv4()
   sessions.set(token, {
@@ -43,6 +47,8 @@ export function createSession(
     signingTimestamp: null,
     pendingSlotDataJson: null,
     position: null,
+    module: module_ ?? null,
+    fileds: fileds_ ?? null,
   })
   return token
 }
