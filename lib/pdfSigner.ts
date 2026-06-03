@@ -167,12 +167,13 @@ async function drawPlaceholderBlock(
 export async function overlaySignaturePlaceholders(pdfBuffer: Buffer): Promise<Buffer> {
   const pdfDoc   = await PDFDocument.load(pdfBuffer)
   const pages    = pdfDoc.getPages()
-  const lastPage = pages[pages.length - 1]
   const helvetica     = await pdfDoc.embedFont(StandardFonts.Helvetica)
   const helveticaBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold)
 
-  for (const slot of SIGNATURE_SLOTS) {
-    await drawPlaceholderBlock(lastPage, slot, { helvetica, helveticaBold })
+  for (const page of pages) {
+    for (const slot of SIGNATURE_SLOTS) {
+      await drawPlaceholderBlock(page, slot, { helvetica, helveticaBold })
+    }
   }
 
   return Buffer.from(await pdfDoc.save())
@@ -222,17 +223,18 @@ export async function embedSignature(
   pdfDoc.setModificationDate(new Date())
 
   const pages    = pdfDoc.getPages()
-  const lastPage = pages[pages.length - 1]
   const helveticaBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold)
   const helvetica     = await pdfDoc.embedFont(StandardFonts.Helvetica)
   const fonts = { helvetica, helveticaBold }
 
   const sorted = [...allSlotData].sort((a, b) => a.slotIndex - b.slotIndex)
-  for (const slotData of sorted) {
-    const slotDef = SIGNATURE_SLOTS[slotData.slotIndex]
-    if (slotDef) await drawSlotBlock(lastPage, slotDef, slotData, fonts, pdfDoc)
+  for (const page of pages) {
+    for (const slotData of sorted) {
+      const slotDef = SIGNATURE_SLOTS[slotData.slotIndex]
+      if (slotDef) await drawSlotBlock(page, slotDef, slotData, fonts, pdfDoc)
+    }
+    drawSignedFooter(page, sorted, fonts)
   }
-  for (const pg of pages) drawSignedFooter(pg, sorted, fonts)
 
   const annotatedBytes = await pdfDoc.save({ useObjectStreams: false })
 
@@ -308,17 +310,18 @@ export async function preparePdfForClientSigning(
   pdfDoc.setModificationDate(signingDate)
 
   const pages    = pdfDoc.getPages()
-  const lastPage = pages[pages.length - 1]
   const helveticaBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold)
   const helvetica     = await pdfDoc.embedFont(StandardFonts.Helvetica)
   const fonts = { helvetica, helveticaBold }
 
   const sorted = [...allSlotData].sort((a, b) => a.slotIndex - b.slotIndex)
-  for (const sd of sorted) {
-    const slotDef = SIGNATURE_SLOTS[sd.slotIndex]
-    if (slotDef) await drawSlotBlock(lastPage, slotDef, sd, fonts, pdfDoc)
+  for (const page of pages) {
+    for (const sd of sorted) {
+      const slotDef = SIGNATURE_SLOTS[sd.slotIndex]
+      if (slotDef) await drawSlotBlock(page, slotDef, sd, fonts, pdfDoc)
+    }
+    drawSignedFooter(page, sorted, fonts)
   }
-  for (const pg of pages) drawSignedFooter(pg, sorted, fonts)
 
   const annotatedBytes     = await pdfDoc.save({ useObjectStreams: false })
   const pdfWithPlaceholder = plainAddPlaceholder({
