@@ -1,7 +1,9 @@
-import { PDFDocument, PDFPage, PDFFont, StandardFonts, rgb } from 'pdf-lib'
+import {
+  PDFDocument, StandardFonts, rgb, PDFPage, PDFFont,
+  PDFName, PDFArray, PDFDict, PDFNumber, PDFString, PDFRef,
+} from 'pdf-lib'
 import forge from 'node-forge'
 import SignPdf from 'node-signpdf'
-import { plainAddPlaceholder, findByteRange } from 'node-signpdf/dist/helpers'
 import fs from 'fs'
 import path from 'path'
 import crypto from 'crypto'
@@ -33,7 +35,7 @@ export interface SignatureSlot {
 }
 
 export const SIGNATURE_SLOTS: SignatureSlot[] = [
-  { slotIndex: 0, label: 'Approved by:', x: 347, y: 55, width: 200, height: 100 },
+  { slotIndex: 0, label: 'Approved by:', x: 430, y: 82, width: 125, height: 52 },
 ]
 
 export const TOTAL_SLOTS = SIGNATURE_SLOTS.length
@@ -58,84 +60,380 @@ interface SlotSigData {
   signedAttrsDer?: string
 }
 
-async function drawSlotBlock(
-  lastPage: PDFPage,
-  slot: SignatureSlot,
-  data: SlotSigData,
-  fonts: { helvetica: PDFFont; helveticaBold: PDFFont },
-  pdfDoc: PDFDocument,
-): Promise<void> {
-  const { helvetica, helveticaBold } = fonts
-  const { x, y, width } = slot
-  const cx = x + width / 2
+// ---------------------------------------------------------------------------
+// BYTE_RANGE_PLACEHOLDER — must match node-signpdf's literal exactly
+// ---------------------------------------------------------------------------
+const BYTE_RANGE_PLACEHOLDER =
+  `/ByteRange [//////////////////// //////////////////// //////////////////// ////////////////////]`
 
-  let displayName = data.fullName
-  try {
-    const cert = forge.pki.certificateFromPem(data.certificate)
-    displayName = cert.subject.getField('CN')?.value ?? data.fullName
-  } catch { /* fall back to fullName */ }
+// ---------------------------------------------------------------------------
+// Low-level PDF helpers (used only for the incremental SigValue append)
+// ---------------------------------------------------------------------------
 
-  const readableTs = data.timestamp.replace('T', ' ').replace(/\.\d{3}Z$/, ' UTC')
-
-  const labelW = helvetica.widthOfTextAtSize(slot.label, 9)
-  lastPage.drawText(slot.label, { x: cx - labelW / 2, y: y + 80, size: 9, font: helvetica })
-
-  const nameW = helveticaBold.widthOfTextAtSize(displayName, 10)
-  lastPage.drawText(displayName, { x: cx - nameW / 2, y: y + 30, size: 10, font: helveticaBold })
-
-  if (data.position) {
-    const posW = helvetica.widthOfTextAtSize(data.position, 9)
-    lastPage.drawText(data.position, { x: cx - posW / 2, y: y + 17, size: 9, font: helvetica, opacity: 0.6 })
+function findMaxObjectNumber(text: string): number {
+  let max = 0
+  const re = /^(\d+)\s+0\s+obj/gm
+  let m: RegExpExecArray | null
+  while ((m = re.exec(text)) !== null) {
+    const n = parseInt(m[1], 10)
+    if (n > max) max = n
   }
+  return max
+}
 
-  const tsText = `Signed: ${readableTs}`
-  const tsW = helvetica.widthOfTextAtSize(tsText, 7)
-  lastPage.drawText(tsText, { x: cx - tsW / 2, y: y + 5, size: 7, font: helvetica, opacity: 0.45 })
+function findRootObjectNumber(text: string): number {
+  const m = text.match(/\/Root\s+(\d+)\s+0\s+R/)
+  if (!m) throw new Error('Cannot find /Root in PDF trailer')
+  return parseInt(m[1], 10)
+}
 
-  if (data.signatureImage) {
-    try {
-      const base64   = data.signatureImage.replace(/^data:image\/png;base64,/, '')
-      const pngBytes = Buffer.from(base64, 'base64')
-      const sigImage = await pdfDoc.embedPng(pngBytes)
-      const sigW     = Math.max(nameW + 20, 100)
-      lastPage.drawImage(sigImage, { x: cx - sigW / 2, y: y + 2, width: sigW, height: 66 })
-    } catch (e) {
-      console.warn('[drawSlotBlock] Could not embed signature image:', (e as Error).message)
+function getPrevStartXref(text: string): number {
+  const m = text.match(/startxref\s+(\d+)\s*%%EOF/)
+  return m ? parseInt(m[1], 10) : 0
+}
+
+function extractDictContent(text: string, objNum: number): string {
+  const re = new RegExp(`\\b${objNum}\\s+0\\s+obj`)
+  const start = text.search(re)
+  if (start < 0) return ''
+  const dictStart = text.indexOf('<<', start)
+  if (dictStart < 0) return ''
+  let depth = 0
+  let i = dictStart
+  while (i < text.length) {
+    if (text[i] === '<' && text[i + 1] === '<') { depth++; i += 2; continue }
+    if (text[i] === '>' && text[i + 1] === '>') {
+      depth--
+      if (depth === 0) return text.slice(dictStart, i + 2)
+      i += 2; continue
     }
-  } else {
-    lastPage.drawLine({
-      start: { x, y: y + 42 }, end: { x: x + width, y: y + 42 },
-      thickness: 0.5, color: rgb(0, 0, 0), opacity: 0.3,
-    })
+    i++
+  }
+  return ''
+}
+
+function pdfDateString(d: Date): string {
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `D:${d.getUTCFullYear()}${p(d.getUTCMonth() + 1)}${p(d.getUTCDate())}` +
+    `${p(d.getUTCHours())}${p(d.getUTCMinutes())}${p(d.getUTCSeconds())}+00'00'`
+}
+
+
+function pdfEscape(s: string): string {
+  return s.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)')
+}
+
+// ---------------------------------------------------------------------------
+// Signature appearance stream
+//
+// Layout (portrait slot, e.g. 200×100 pt):
+//
+//  ┌──────────────────────────────┐
+//  │ Digitally signed by          │  ← gray label, 6.5pt
+//  │ Juan dela Cruz               │  ← signer name, bold 11pt
+//  │──────────────────────────────│  ← thin separator line
+//  │ cn=Juan dela Cruz, o=...     │  ← DN, 6pt gray
+//  │ Date: 2026.06.03 06:47 +00   │  ← 7pt
+//  │ Reason: Approved             │  ← 7pt
+//  └──────────────────────────────┘
+//
+// No left icon column — clean text-only style matching the reference stamp.
+// ---------------------------------------------------------------------------
+
+// Layout (two-column):
+//
+//  ┌──────────────┬───────────────────────────┐
+//  │              │ Digitally signed by        │
+//  │  signature   │                            │
+//  │  image here  │ {Name here}                │
+//  │              │                            │
+//  │              │ {details here}             │
+//  └──────────────┴───────────────────────────┘
+//
+// Left column: handwritten signature image (or blank if none).
+// Right column: label → name (bold) → details.
+// Outer border always drawn.
+function buildAppearanceStream(params: {
+  signerCN: string
+  rectWidth: number
+  rectHeight: number
+  hasImage?: boolean
+}): string {
+  const { signerCN, rectWidth, rectHeight, hasImage } = params
+
+  const PAD     = 4
+  const DIVIDER = rectWidth * 0.36
+  const TEXT_X  = DIVIDER + PAD
+
+  const ops: string[] = ['q']
+  ops.push(`1 1 1 rg 0 0 ${rectWidth} ${rectHeight} re f`)
+
+  // Right column: "Digitally / signed by" + name parts, centred vertically
+  const nameParts  = signerCN.trim().split(/\s+/)
+  const LINE_H     = 7.5
+  const totalLines = 2 + nameParts.length
+  const blockH     = totalLines * LINE_H
+  const textMidY   = rectHeight / 2
+  let curY = textMidY + blockH / 2 - LINE_H
+
+  ops.push('BT')
+  ops.push(`/He 6.5 Tf 0.35 0.35 0.5 rg`)
+  ops.push(`1 0 0 1 ${TEXT_X} ${curY.toFixed(2)} Tm`)
+  ops.push(`(Digitally) Tj`)
+  curY -= LINE_H
+  ops.push(`1 0 0 1 ${TEXT_X} ${curY.toFixed(2)} Tm`)
+  ops.push(`(signed by) Tj`)
+  curY -= LINE_H
+  ops.push(`/HeBo 7 Tf 0.05 0.2 0.5 rg`)
+  for (const part of nameParts) {
+    ops.push(`1 0 0 1 ${TEXT_X} ${curY.toFixed(2)} Tm`)
+    ops.push(`(${pdfEscape(part)}) Tj`)
+    curY -= LINE_H
+  }
+  ops.push('ET')
+
+  // Left column: image centred with text block
+  if (hasImage) {
+    const imgH = Math.min(blockH + LINE_H, rectHeight - PAD * 2)
+    const imgW = DIVIDER - PAD * 2
+    const imgY = textMidY - imgH / 2
+    ops.push(`q ${imgW} 0 0 ${imgH} ${PAD} ${imgY.toFixed(2)} cm /SigImg Do Q`)
+  }
+
+  ops.push('Q')
+  return ops.join('\n')
+}
+
+// ---------------------------------------------------------------------------
+// Add visual signature widget via pdf-lib (NO /V — added as incremental later)
+// Returns the widget's object number so we can update it after save.
+// ---------------------------------------------------------------------------
+
+function extractSignerInfo(certPem: string, fallback: string): { signerName: string; signerDN: string; certPosition: string } {
+  try {
+    const cert    = forge.pki.certificateFromPem(certPem)
+    const cn      = cert.subject.getField('CN')?.value  ?? fallback
+    const org     = cert.subject.getField('O')?.value   ?? ''
+    const country = cert.subject.getField('C')?.value   ?? ''
+    const ou      = cert.subject.getField('OU')?.value  ?? ''
+    const parts: string[] = []
+    if (cn)      parts.push(`cn=${cn}`)
+    if (org)     parts.push(`o=${org}`)
+    if (country) parts.push(`c=${country}`)
+    return { signerName: cn, signerDN: parts.join(', '), certPosition: ou }
+  } catch {
+    return { signerName: fallback, signerDN: fallback, certPosition: '' }
   }
 }
 
-function drawSignedFooter(page: PDFPage, signers: SlotSigData[], fonts: { helvetica: PDFFont }): void {
-  const { width } = page.getSize()
-  const lineHeight = 10
-  const baseY      = 8
-  const totalH     = signers.length * lineHeight + 6
+// Draws bold name + position as static (non-clickable) text below the widget slot.
+function drawNamePlate(
+  page: PDFPage,
+  slot: SignatureSlot,
+  name: string,
+  position: string,
+  fonts: { helvetica: PDFFont; bold: PDFFont },
+): void {
+  const { x, y, width } = slot
+  const AVG      = 0.52
+  const NAME_H   = 9
+  const POS_H    = position ? 8 : 0
+  const nameSize = (() => { let s = 8; while (s > 5 && name.length * s * AVG > width - 8) s--; return s })()
+  const nameW    = name.length * nameSize * AVG
+  const nameX    = x + (width - nameW) / 2
+  const nameY    = y - NAME_H - 2
+  page.drawText(name, { x: nameX, y: nameY, size: nameSize, font: fonts.bold, color: rgb(0, 0, 0) })
 
-  page.drawLine({
-    start: { x: 30, y: baseY + totalH }, end: { x: width - 30, y: baseY + totalH },
-    thickness: 0.3, color: rgb(0.4, 0.4, 0.5), opacity: 0.4,
-  })
-
-  signers.forEach((s, i) => {
-    const readableDate = s.timestamp.replace('T', ' ').replace(/\.\d{3}Z$/, ' UTC')
-    const text  = `Digitally signed by ${s.fullName}  |  ${readableDate}`
-    const textW = fonts.helvetica.widthOfTextAtSize(text, 6.5)
-    page.drawText(text, {
-      x: (width - textW) / 2,
-      y: baseY + (signers.length - 1 - i) * lineHeight,
-      size: 6.5, font: fonts.helvetica,
-      color: rgb(0.2, 0.2, 0.35), opacity: 0.6,
-    })
-  })
+  if (position) {
+    const posSize = (() => { let s = 6; while (s > 5 && position.length * s * AVG > width - 8) s--; return s })()
+    const posW  = position.length * posSize * AVG
+    const posX  = x + (width - posW) / 2
+    const posY  = nameY - POS_H - 1
+    page.drawText(position, { x: posX, y: posY, size: posSize, font: fonts.helvetica, color: rgb(0.3, 0.3, 0.3) })
+  }
 }
+
+// Creates one parent Sig field + one widget annotation per page.
+// All widgets share the same appearance and /V (via parent), so every page is clickable.
+// Returns the FIELD object number (passed to appendSignatureValue to add /V).
+async function addSignatureFieldAllPages(
+  pdfDoc: PDFDocument,
+  slot: SignatureSlot,
+  signerName: string,
+  fieldName: string,
+  signatureImageBase64?: string | null,
+): Promise<number> {
+  const context = pdfDoc.context
+  const pages   = pdfDoc.getPages()
+  const { x, y, width, height } = slot
+
+  // Embed image once — shared XObject across all page widgets
+  let embeddedImgRef: PDFRef | null = null
+  if (signatureImageBase64) {
+    try {
+      const b64   = signatureImageBase64.replace(/^data:image\/\w+;base64,/, '')
+      const bytes = Buffer.from(b64, 'base64')
+      let img: { ref: PDFRef }
+      try { img = await pdfDoc.embedPng(bytes) as any }
+      catch { img = await pdfDoc.embedJpg(bytes) as any }
+      embeddedImgRef = img.ref
+    } catch { /* text-only fallback */ }
+  }
+
+  const apContent = buildAppearanceStream({
+    signerCN: signerName,
+    rectWidth: width, rectHeight: height,
+    hasImage: embeddedImgRef != null,
+  })
+
+  const fontResources = context.obj({
+    He:   context.obj({ Type: PDFName.of('Font'), Subtype: PDFName.of('Type1'), BaseFont: PDFName.of('Helvetica') }),
+    HeBo: context.obj({ Type: PDFName.of('Font'), Subtype: PDFName.of('Type1'), BaseFont: PDFName.of('Helvetica-Bold') }),
+  })
+  const resourceDict: Record<string, any> = { Font: fontResources }
+  if (embeddedImgRef) resourceDict['XObject'] = context.obj({ SigImg: embeddedImgRef })
+
+  const xObjectStream = context.stream(apContent, {
+    Type:      PDFName.of('XObject'),
+    Subtype:   PDFName.of('Form'),
+    FormType:  PDFNumber.of(1),
+    BBox:      context.obj([0, 0, width, height]),
+    Resources: context.obj(resourceDict),
+  })
+  const xObjectRef = context.register(xObjectStream)
+
+  // Parent field: /FT /Sig, /T, /Kids — /V added later by appendSignatureValue
+  const fieldDict = context.obj({
+    FT: PDFName.of('Sig'),
+    T:  PDFString.of(fieldName),
+    F:  PDFNumber.of(4),
+    DA: PDFString.of(''),
+  }) as PDFDict
+  const fieldRef = context.register(fieldDict)
+
+  // One widget per page — /Parent → fieldRef, same appearance XObject
+  const widgetRefs: PDFRef[] = []
+  for (const page of pages) {
+    const widgetDict = context.obj({
+      Type:    PDFName.of('Annot'),
+      Subtype: PDFName.of('Widget'),
+      Rect:    context.obj([x, y, x + width, y + height]),
+      F:       PDFNumber.of(4),
+      Parent:  fieldRef,
+      AP:      context.obj({ N: xObjectRef }),
+      P:       page.ref,
+    }) as PDFDict
+    const widgetRef = context.register(widgetDict)
+    widgetRefs.push(widgetRef)
+
+    const pageNode = page.node
+    const existing = pageNode.lookup(PDFName.of('Annots'))
+    if (existing instanceof PDFArray) {
+      existing.push(widgetRef)
+    } else {
+      pageNode.set(PDFName.of('Annots'), context.obj([widgetRef]))
+    }
+  }
+
+  fieldDict.set(PDFName.of('Kids'), context.obj(widgetRefs))
+
+  // Register field in AcroForm /Fields (not individual widgets)
+  const catalog = pdfDoc.catalog
+  let acroForm = catalog.lookupMaybe(PDFName.of('AcroForm'), PDFDict)
+  if (!acroForm) {
+    const acroFormDict = context.obj({
+      Fields:   context.obj([fieldRef]),
+      SigFlags: PDFNumber.of(3),
+    }) as PDFDict
+    catalog.set(PDFName.of('AcroForm'), context.register(acroFormDict))
+  } else {
+    acroForm.set(PDFName.of('SigFlags'), PDFNumber.of(3))
+    const fieldsArr = acroForm.lookup(PDFName.of('Fields'))
+    if (fieldsArr instanceof PDFArray) {
+      fieldsArr.push(fieldRef)
+    } else {
+      acroForm.set(PDFName.of('Fields'), context.obj([fieldRef]))
+    }
+  }
+
+  return fieldRef.objectNumber
+}
+
+// ---------------------------------------------------------------------------
+// Append incremental update: SigValue dict + updated widget (/V added)
+// This is the ONLY low-level PDF manipulation — no page/catalog touching.
+// ---------------------------------------------------------------------------
+
+function appendSignatureValue(
+  pdfBuf: Buffer,
+  widgetObjNum: number,
+  signerName: string,
+  reason: string,
+  timestamp: string,
+  signatureLength = 8192,
+): Buffer {
+  const text    = pdfBuf.toString('latin1')
+  const nextObj = findMaxObjectNumber(text) + 1
+  const rootNum = findRootObjectNumber(text)
+  const prev    = getPrevStartXref(text)
+  const sigDate = pdfDateString(new Date(timestamp))
+
+  const chunks: Buffer[] = [pdfBuf]
+  let offset = pdfBuf.length
+  const entries: { objNum: number; offset: number }[] = []
+
+  function emit(objNum: number, body: string): void {
+    const s = `\n${objNum} 0 obj\n${body}\nendobj\n`
+    entries.push({ objNum, offset })
+    const chunk = Buffer.from(s, 'latin1')
+    offset += chunk.length
+    chunks.push(chunk)
+  }
+
+  // 1. Signature value dict with ByteRange + Contents placeholders
+  const sigValObjNum = nextObj
+  const placeholder  = '0'.repeat(signatureLength * 2)
+  emit(sigValObjNum, [
+    `<<`,
+    `/Type /Sig`,
+    `/Filter /Adobe.PPKLite`,
+    `/SubFilter /adbe.pkcs7.detached`,
+    `/Name (${pdfEscape(signerName)})`,
+    `/Reason (${pdfEscape(reason)})`,
+    `/M (${sigDate})`,
+    BYTE_RANGE_PLACEHOLDER,
+    `/Contents <${placeholder}>`,
+    `>>`,
+  ].join('\n'))
+
+  // 2. Updated widget: extract existing dict, append /V
+  const existingWidgetDict = extractDictContent(text, widgetObjNum)
+  if (!existingWidgetDict) throw new Error(`Widget object ${widgetObjNum} not found after save`)
+  // Replace the final >> with /V ref >>
+  const lastClose = existingWidgetDict.lastIndexOf('>>')
+  const updatedWidgetDict =
+    existingWidgetDict.slice(0, lastClose) + `/V ${sigValObjNum} 0 R\n>>`
+  emit(widgetObjNum, updatedWidgetDict)
+
+  // 3. New xref + trailer
+  const xrefOffset = offset
+  const sorted = [...entries].sort((a, b) => a.objNum - b.objNum)
+  let xref = `\nxref\n`
+  for (const { objNum, offset: off } of sorted) {
+    xref += `${objNum} 1\n${String(off).padStart(10, '0')} 00000 n \n`
+  }
+  xref += `trailer\n<< /Size ${nextObj + 1} /Root ${rootNum} 0 R /Prev ${prev} >>\nstartxref\n${xrefOffset}\n%%EOF\n`
+
+  chunks.push(Buffer.from(xref, 'latin1'))
+  return Buffer.concat(chunks)
+}
+
+// ---------------------------------------------------------------------------
+// Placeholder overlay (unsigned visual blocks)
+// ---------------------------------------------------------------------------
 
 async function drawPlaceholderBlock(
-  lastPage: PDFPage,
+  page: PDFPage,
   slot: SignatureSlot,
   fonts: { helvetica: PDFFont; helveticaBold: PDFFont },
 ): Promise<void> {
@@ -144,41 +442,40 @@ async function drawPlaceholderBlock(
   const cx = x + width / 2
   const cy = y + height / 2
 
-  lastPage.drawRectangle({
+  page.drawRectangle({
     x, y, width, height,
     color: rgb(0.95, 0.97, 1), borderColor: rgb(0.13, 0.38, 0.73),
     borderWidth: 1, opacity: 1, borderOpacity: 0.45,
   })
-
-  const ix = cx - 4
-  const iy = cy + 18
-  lastPage.drawLine({ start: { x: ix, y: iy - 12 }, end: { x: ix + 10, y: iy + 6 }, thickness: 1.5, color: rgb(0.13, 0.38, 0.73), opacity: 0.6 })
-  lastPage.drawLine({ start: { x: ix - 2, y: iy - 14 }, end: { x: ix + 3, y: iy - 14 }, thickness: 1.5, color: rgb(0.13, 0.38, 0.73), opacity: 0.6 })
-
   const label  = 'DIGITAL SIGNATURE'
   const labelW = helveticaBold.widthOfTextAtSize(label, 8)
-  lastPage.drawText(label, { x: cx - labelW / 2, y: cy - 2, size: 8, font: helveticaBold, color: rgb(0.13, 0.38, 0.73), opacity: 0.75 })
-
+  page.drawText(label, { x: cx - labelW / 2, y: cy - 2, size: 8, font: helveticaBold, color: rgb(0.13, 0.38, 0.73), opacity: 0.75 })
   const sub  = 'Awaiting signature'
   const subW = helvetica.widthOfTextAtSize(sub, 7)
-  lastPage.drawText(sub, { x: cx - subW / 2, y: cy - 14, size: 7, font: helvetica, color: rgb(0.4, 0.4, 0.5), opacity: 0.7 })
+  page.drawText(sub, { x: cx - subW / 2, y: cy - 14, size: 7, font: helvetica, color: rgb(0.4, 0.4, 0.5), opacity: 0.7 })
 }
 
+
+
+// ---------------------------------------------------------------------------
+// Public: overlay unsigned placeholders
+// ---------------------------------------------------------------------------
 export async function overlaySignaturePlaceholders(pdfBuffer: Buffer): Promise<Buffer> {
-  const pdfDoc   = await PDFDocument.load(pdfBuffer)
-  const pages    = pdfDoc.getPages()
+  const pdfDoc        = await PDFDocument.load(pdfBuffer)
+  const pages         = pdfDoc.getPages()
   const helvetica     = await pdfDoc.embedFont(StandardFonts.Helvetica)
   const helveticaBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold)
-
   for (const page of pages) {
     for (const slot of SIGNATURE_SLOTS) {
       await drawPlaceholderBlock(page, slot, { helvetica, helveticaBold })
     }
   }
-
   return Buffer.from(await pdfDoc.save())
 }
 
+// ---------------------------------------------------------------------------
+// Public: server-side sign
+// ---------------------------------------------------------------------------
 export async function embedSignature(
   docId: string,
   slotIndex: number,
@@ -188,15 +485,13 @@ export async function embedSignature(
   position?: string | null,
   signatureImageBase64?: string | null,
 ): Promise<string> {
-  const outputPath   = path.join(PDFS_DIR, 'signed', `${docId}.pdf`)
-  const sigDataPath  = path.join(PDFS_DIR, 'signed', `${docId}.sig.json`)
+  const outputPath  = path.join(PDFS_DIR, 'signed', `${docId}.pdf`)
+  const sigDataPath = path.join(PDFS_DIR, 'signed', `${docId}.sig.json`)
 
   const slot = SIGNATURE_SLOTS[slotIndex]
   if (!slot) throw new Error(`Invalid slot index: ${slotIndex}`)
 
-  const mobileCert  = forge.pki.certificateFromPem(certPem)
-  const signerName  = mobileCert.subject.getField('CN')?.value ?? 'Unknown'
-  const signerOrg   = mobileCert.subject.getField('O')?.value  ?? ''
+  const { signerName } = extractSignerInfo(certPem, fullName ?? 'Unknown')
   const timestamp   = new Date().toISOString()
   const docHash     = await getDocumentHash(docId)
   const displayName = fullName?.trim() || signerName
@@ -208,7 +503,6 @@ export async function embedSignature(
       if (Array.isArray(existing)) allSlotData = existing
     } catch { /* start fresh */ }
   }
-
   allSlotData = allSlotData.filter(s => s.slotIndex !== slotIndex)
   allSlotData.push({
     slotIndex, signature: signatureB64, certificate: certPem,
@@ -222,40 +516,55 @@ export async function embedSignature(
   pdfDoc.setProducer('PDF Signing App')
   pdfDoc.setModificationDate(new Date())
 
-  const pages    = pdfDoc.getPages()
-  const helveticaBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold)
-  const helvetica     = await pdfDoc.embedFont(StandardFonts.Helvetica)
-  const fonts = { helvetica, helveticaBold }
+  const sorted    = [...allSlotData].sort((a, b) => a.slotIndex - b.slotIndex)
+  const pages     = pdfDoc.getPages()
+  const helvetica = await pdfDoc.embedFont(StandardFonts.Helvetica)
+  const bold      = await pdfDoc.embedFont(StandardFonts.HelveticaBold)
 
-  const sorted = [...allSlotData].sort((a, b) => a.slotIndex - b.slotIndex)
-  for (const page of pages) {
-    for (const slotData of sorted) {
-      const slotDef = SIGNATURE_SLOTS[slotData.slotIndex]
-      if (slotDef) await drawSlotBlock(page, slotDef, slotData, fonts, pdfDoc)
+  // Interactive widget on EVERY page (all pages clickable, share /V via parent field)
+  const fieldObjNums: { slotData: SlotSigData; fieldObjNum: number }[] = []
+  for (const sd of sorted) {
+    const slotDef = SIGNATURE_SLOTS[sd.slotIndex]
+    if (!slotDef) continue
+    const { signerName: cn, certPosition } = extractSignerInfo(sd.certificate, sd.fullName)
+    const displayPos = sd.position?.trim() || certPosition
+    const fn = await addSignatureFieldAllPages(
+      pdfDoc, slotDef, cn,
+      `Sig_${sd.slotIndex}`, sd.signatureImage,
+    )
+    fieldObjNums.push({ slotData: sd, fieldObjNum: fn })
+
+    // Static name + position drawn below the widget on every page (not clickable)
+    for (const page of pages) {
+      drawNamePlate(page, slotDef, cn, displayPos, { helvetica, bold })
     }
-    drawSignedFooter(page, sorted, fonts)
   }
 
-  const annotatedBytes = await pdfDoc.save({ useObjectStreams: false })
+  let buf: Buffer = Buffer.from(await pdfDoc.save({ useObjectStreams: false }))
 
-  const pdfWithPlaceholder = plainAddPlaceholder({
-    pdfBuffer: Buffer.from(annotatedBytes),
-    reason: `Signed by ${signerName}${signerOrg ? ` (${signerOrg})` : ''}`,
-    name: signerName,
-    signatureLength: 8192,
-  })
+  // Append SigValue + /V for each slot as incremental updates
+  for (const { slotData: sd, fieldObjNum } of fieldObjNums) {
+    const { signerName: cn, certPosition } = extractSignerInfo(sd.certificate, sd.fullName)
+    const displayPos = sd.position?.trim() || certPosition
+    buf = appendSignatureValue(buf, fieldObjNum, cn, displayPos, sd.timestamp)
+  }
 
+  // Sign with server P12
   const p12Buffer  = fs.readFileSync(path.join(CERTS_DIR, 'signer.p12'))
   const passphrase = process.env.P12_PASSWORD
   if (!passphrase) throw new Error('P12_PASSWORD environment variable is not set')
-  const signedPdfBuffer = SignPdf.sign(pdfWithPlaceholder, p12Buffer, { passphrase })
 
-  fs.writeFileSync(outputPath, signedPdfBuffer)
+  const signedBuf = SignPdf.sign(buf, p12Buffer, { passphrase })
+
+  fs.mkdirSync(path.join(PDFS_DIR, 'signed'), { recursive: true })
+  fs.writeFileSync(outputPath, signedBuf)
   fs.writeFileSync(sigDataPath, JSON.stringify(allSlotData, null, 2))
-
   return outputPath
 }
 
+// ---------------------------------------------------------------------------
+// Public: prepare PDF for client-side signing
+// ---------------------------------------------------------------------------
 export interface PrepareForClientResult {
   signedAttrsDer: Buffer
   cmsDer: Buffer
@@ -280,9 +589,7 @@ export async function preparePdfForClientSigning(
   const slot = SIGNATURE_SLOTS[slotIndex]
   if (!slot) throw new Error(`Invalid slot index: ${slotIndex}`)
 
-  const mobileCert  = forge.pki.certificateFromPem(certPem)
-  const signerName  = mobileCert.subject.getField('CN')?.value ?? 'Unknown'
-  const signerOrg   = mobileCert.subject.getField('O')?.value  ?? ''
+  const { signerName } = extractSignerInfo(certPem, fullName ?? 'Unknown')
   const timestamp   = new Date().toISOString()
   const signingDate = new Date(timestamp)
   const docHash     = await getDocumentHash(docId, module_, fileds_)
@@ -295,7 +602,6 @@ export async function preparePdfForClientSigning(
       if (Array.isArray(existing)) allSlotData = existing
     } catch { /* start fresh */ }
   }
-
   allSlotData = allSlotData.filter(s => s.slotIndex !== slotIndex)
   allSlotData.push({
     slotIndex, signature: '', certificate: certPem,
@@ -309,48 +615,61 @@ export async function preparePdfForClientSigning(
   pdfDoc.setProducer('PDF Signing App')
   pdfDoc.setModificationDate(signingDate)
 
-  const pages    = pdfDoc.getPages()
-  const helveticaBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold)
-  const helvetica     = await pdfDoc.embedFont(StandardFonts.Helvetica)
-  const fonts = { helvetica, helveticaBold }
+  const sorted    = [...allSlotData].sort((a, b) => a.slotIndex - b.slotIndex)
+  const pages     = pdfDoc.getPages()
+  const helvetica = await pdfDoc.embedFont(StandardFonts.Helvetica)
+  const bold      = await pdfDoc.embedFont(StandardFonts.HelveticaBold)
 
-  const sorted = [...allSlotData].sort((a, b) => a.slotIndex - b.slotIndex)
-  for (const page of pages) {
-    for (const sd of sorted) {
-      const slotDef = SIGNATURE_SLOTS[sd.slotIndex]
-      if (slotDef) await drawSlotBlock(page, slotDef, sd, fonts, pdfDoc)
+  // Interactive widget on EVERY page (all pages clickable, share /V via parent field)
+  const fieldObjNums: { slotData: SlotSigData; fieldObjNum: number }[] = []
+  for (const sd of sorted) {
+    const slotDef = SIGNATURE_SLOTS[sd.slotIndex]
+    if (!slotDef) continue
+    const { signerName: cn, certPosition } = extractSignerInfo(sd.certificate, sd.fullName)
+    const displayPos = sd.position?.trim() || certPosition
+    const fn = await addSignatureFieldAllPages(
+      pdfDoc, slotDef, cn,
+      `Sig_${sd.slotIndex}`, sd.signatureImage,
+    )
+    fieldObjNums.push({ slotData: sd, fieldObjNum: fn })
+
+    for (const page of pages) {
+      drawNamePlate(page, slotDef, cn, displayPos, { helvetica, bold })
     }
-    drawSignedFooter(page, sorted, fonts)
   }
 
-  const annotatedBytes     = await pdfDoc.save({ useObjectStreams: false })
-  const pdfWithPlaceholder = plainAddPlaceholder({
-    pdfBuffer: Buffer.from(annotatedBytes),
-    reason: `Signed by ${signerName}${signerOrg ? ` (${signerOrg})` : ''}`,
-    name: signerName,
-    signatureLength: 8192,
-  })
+  let buf: Buffer = Buffer.from(await pdfDoc.save({ useObjectStreams: false }))
 
-  const { byteRangePlaceholder } = findByteRange(pdfWithPlaceholder)
-  const byteRangePos   = pdfWithPlaceholder.indexOf(byteRangePlaceholder!)
-  const byteRangeEnd   = byteRangePos + byteRangePlaceholder!.length
-  const contentsTagPos = pdfWithPlaceholder.indexOf('/Contents ', byteRangeEnd)
-  const placeholderPos = pdfWithPlaceholder.indexOf('<', contentsTagPos)
-  const placeholderEnd = pdfWithPlaceholder.indexOf('>', placeholderPos)
+  for (const { slotData: sd, fieldObjNum } of fieldObjNums) {
+    const { signerName: cn, certPosition } = extractSignerInfo(sd.certificate, sd.fullName)
+    const displayPos = sd.position?.trim() || certPosition
+    buf = appendSignatureValue(buf, fieldObjNum, cn, displayPos, sd.timestamp)
+  }
+
+  // Locate ByteRange placeholder and compute actual byte ranges
+  const BRANGE_BUF = Buffer.from(BYTE_RANGE_PLACEHOLDER, 'latin1')
+  let byteRangePos = -1
+  for (let i = buf.length - BRANGE_BUF.length; i >= 0; i--) {
+    if (buf.slice(i, i + BRANGE_BUF.length).equals(BRANGE_BUF)) { byteRangePos = i; break }
+  }
+  if (byteRangePos < 0) throw new Error('ByteRange placeholder not found')
+
+  const byteRangeEnd   = byteRangePos + BRANGE_BUF.length
+  const contentsTagPos = buf.indexOf(Buffer.from('/Contents ', 'latin1'), byteRangeEnd)
+  const placeholderPos = buf.indexOf(Buffer.from('<', 'latin1'), contentsTagPos)
+  const placeholderEnd = buf.indexOf(Buffer.from('>', 'latin1'), placeholderPos)
   const placeholderLenWithBrackets = placeholderEnd + 1 - placeholderPos
 
-  const byteRange = [0, 0, 0, 0]
-  byteRange[1] = placeholderPos
-  byteRange[2] = byteRange[1] + placeholderLenWithBrackets
-  byteRange[3] = pdfWithPlaceholder.length - byteRange[2]
+  const byteRange = [0, placeholderPos, placeholderPos + placeholderLenWithBrackets, 0]
+  byteRange[3] = buf.length - byteRange[2]
 
   let actualByteRange = `/ByteRange [${byteRange.join(' ')}]`
-  actualByteRange += ' '.repeat(byteRangePlaceholder!.length - actualByteRange.length)
+  actualByteRange += ' '.repeat(BRANGE_BUF.length - actualByteRange.length)
 
   const prePreparedPdf = Buffer.concat([
-    pdfWithPlaceholder.slice(0, byteRangePos),
-    Buffer.from(actualByteRange),
-    pdfWithPlaceholder.slice(byteRangeEnd),
+    buf.slice(0, byteRangePos),
+    Buffer.from(actualByteRange, 'latin1'),
+    buf.slice(byteRangeEnd),
   ])
 
   const signedContent = Buffer.concat([
@@ -358,22 +677,24 @@ export async function preparePdfForClientSigning(
     prePreparedPdf.slice(byteRange[2], byteRange[2] + byteRange[3]),
   ])
 
-  const p12Path    = path.join(CERTS_DIR, 'signer.p12')
-  const p12Buffer  = fs.readFileSync(p12Path)
+  // Build detached CMS using server key + mobile certificate
+  const p12Buffer  = fs.readFileSync(path.join(CERTS_DIR, 'signer.p12'))
   const passphrase = process.env.P12_PASSWORD
   if (!passphrase) throw new Error('P12_PASSWORD environment variable is not set')
+
   const forgeBuf  = forge.util.createBuffer(p12Buffer.toString('binary'))
   const p12Asn1   = forge.asn1.fromDer(forgeBuf)
-  const p12       = forge.pkcs12.pkcs12FromAsn1(p12Asn1, passphrase)
-  const keyBags   = p12.getBags({ bagType: forge.pki.oids.pkcs8ShroudedKeyBag })
+  const p12obj    = forge.pkcs12.pkcs12FromAsn1(p12Asn1, passphrase)
+  const keyBags   = p12obj.getBags({ bagType: forge.pki.oids.pkcs8ShroudedKeyBag })
   const serverKey = keyBags[forge.pki.oids.pkcs8ShroudedKeyBag]![0].key as forge.pki.rsa.PrivateKey
 
+  const mobileCert = forge.pki.certificateFromPem(certPem)
   const p7 = forge.pkcs7.createSignedData()
   p7.content = forge.util.createBuffer(signedContent.toString('binary'))
   p7.addCertificate(mobileCert)
   if (chainPems?.length) {
     for (const pem of chainPems) {
-      try { p7.addCertificate(forge.pki.certificateFromPem(pem)) } catch { /* skip malformed */ }
+      try { p7.addCertificate(forge.pki.certificateFromPem(pem)) } catch { /* skip */ }
     }
   }
   p7.addSigner({
@@ -388,9 +709,9 @@ export async function preparePdfForClientSigning(
   })
   p7.sign({ detached: true })
 
-  const signedAttrsAsn1     = ((p7 as any).signers[0] as any).authenticatedAttributesAsn1 as forge.asn1.Asn1
-  const rawSignedAttrsDer   = Buffer.from(forge.asn1.toDer(signedAttrsAsn1).getBytes(), 'binary')
-  const signedAttrsDer      = rawSignedAttrsDer[0] === 0xa0
+  const signedAttrsAsn1   = ((p7 as any).signers[0] as any).authenticatedAttributesAsn1 as forge.asn1.Asn1
+  const rawSignedAttrsDer = Buffer.from(forge.asn1.toDer(signedAttrsAsn1).getBytes(), 'binary')
+  const signedAttrsDer    = rawSignedAttrsDer[0] === 0xa0
     ? Buffer.concat([Buffer.from([0x31]), rawSignedAttrsDer.slice(1)])
     : rawSignedAttrsDer
 
@@ -403,6 +724,9 @@ export async function preparePdfForClientSigning(
   }
 }
 
+// ---------------------------------------------------------------------------
+// Public: embed client RSA signature (unchanged logic)
+// ---------------------------------------------------------------------------
 export async function embedClientSignature(
   docId: string,
   signatureB64: string,
@@ -435,8 +759,7 @@ export async function embedClientSignature(
 
   if (!hdrOk) {
     throw new Error(
-      `CMS signature OCTET STRING header not found at expected offset ${sigOffset}. ` +
-      `Ensure server and mobile both use the same RSA key size.`,
+      `CMS signature OCTET STRING header not found at expected offset ${sigOffset}.`,
     )
   }
 
@@ -457,6 +780,7 @@ export async function embedClientSignature(
     prePreparedPdf.slice(byteRange[2]),
   ])
 
+  fs.mkdirSync(path.join(PDFS_DIR, 'signed'), { recursive: true })
   fs.writeFileSync(outputPath, signedPdf)
 
   const allSlotData: SlotSigData[] = JSON.parse(pendingSlotDataJson)
@@ -466,10 +790,12 @@ export async function embedClientSignature(
     if (signedAttrsDerB64) slotEntry.signedAttrsDer = signedAttrsDerB64
   }
   fs.writeFileSync(sigDataPath, JSON.stringify(allSlotData, null, 2))
-
   return outputPath
 }
 
+// ---------------------------------------------------------------------------
+// Public: verify
+// ---------------------------------------------------------------------------
 export interface VerifyResult {
   valid: boolean
   signer?: string
@@ -482,44 +808,37 @@ export interface VerifyResult {
 
 export async function verifySignature(docId: string): Promise<VerifyResult[]> {
   const sigDataPath = path.join(PDFS_DIR, 'signed', `${docId}.sig.json`)
-
   if (!fs.existsSync(sigDataPath)) {
     return [{ valid: false, reason: 'No signature data found for this document' }]
   }
-
   try {
     const raw          = JSON.parse(fs.readFileSync(sigDataPath, 'utf8'))
     const sigDataArray: SlotSigData[] = Array.isArray(raw) ? raw : [raw]
-
-    return sigDataArray
-      .sort((a, b) => a.slotIndex - b.slotIndex)
-      .map(sigData => {
-        try {
-          const cert      = forge.pki.certificateFromPem(sigData.certificate)
-          const publicKey = cert.publicKey as forge.pki.rsa.PublicKey
-          const md        = forge.md.sha256.create()
-
-          if (sigData.signedAttrsDer) {
-            md.update(Buffer.from(sigData.signedAttrsDer, 'base64').toString('binary'))
-          } else {
-            md.update(forge.util.hexToBytes(sigData.docHash))
-          }
-
-          const signatureBytes = forge.util.decode64(sigData.signature)
-          const valid = publicKey.verify(md.digest().bytes(), signatureBytes)
-          return {
-            valid,
-            signer:       sigData.fullName || cert.subject.getField('CN')?.value || 'Unknown',
-            organization: sigData.position  || cert.subject.getField('O')?.value  || '',
-            timestamp:    sigData.timestamp,
-            certExpires:  cert.validity.notAfter,
-            slotLabel:    SIGNATURE_SLOTS[sigData.slotIndex]?.label ?? `Signer ${sigData.slotIndex + 1}`,
-            reason:       valid ? null : 'Signature verification failed',
-          }
-        } catch (e) {
-          return { valid: false, reason: (e as Error).message }
+    return sigDataArray.sort((a, b) => a.slotIndex - b.slotIndex).map(sigData => {
+      try {
+        const cert      = forge.pki.certificateFromPem(sigData.certificate)
+        const publicKey = cert.publicKey as forge.pki.rsa.PublicKey
+        const md        = forge.md.sha256.create()
+        if (sigData.signedAttrsDer) {
+          md.update(Buffer.from(sigData.signedAttrsDer, 'base64').toString('binary'))
+        } else {
+          md.update(forge.util.hexToBytes(sigData.docHash))
         }
-      })
+        const signatureBytes = forge.util.decode64(sigData.signature)
+        const valid = publicKey.verify(md.digest().bytes(), signatureBytes)
+        return {
+          valid,
+          signer:       sigData.fullName || cert.subject.getField('CN')?.value || 'Unknown',
+          organization: sigData.position  || cert.subject.getField('O')?.value  || '',
+          timestamp:    sigData.timestamp,
+          certExpires:  cert.validity.notAfter,
+          slotLabel:    SIGNATURE_SLOTS[sigData.slotIndex]?.label ?? `Signer ${sigData.slotIndex + 1}`,
+          reason:       valid ? null : 'Signature verification failed',
+        }
+      } catch (e) {
+        return { valid: false, reason: (e as Error).message }
+      }
+    })
   } catch (e) {
     return [{ valid: false, reason: (e as Error).message }]
   }

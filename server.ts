@@ -54,7 +54,33 @@ async function start() {
 
   app.listen(Number(PORT), '0.0.0.0', () => {
     console.log(`Signing server running on http://0.0.0.0:${PORT}`)
+    testConnections()
   })
+}
+
+async function testConnections() {
+  const uploadUrl = process.env.UPLOAD_SERVER_URL || 'http://localhost:9004'
+  const socketUrl = process.env.SOCKET_SERVER_URL || ''
+
+  // Test upload server
+  try {
+    const res = await fetch(uploadUrl, { method: 'HEAD', signal: AbortSignal.timeout(3000) })
+    console.log(`[startup] Upload server (${uploadUrl}): OK (${res.status})`)
+  } catch (err: any) {
+    console.warn(`[startup] Upload server (${uploadUrl}): UNREACHABLE — ${err.message}`)
+  }
+
+  // Test socket server
+  if (!socketUrl) {
+    console.warn('[startup] Socket server: NOT CONFIGURED (set SOCKET_SERVER_URL in .env)')
+    return
+  }
+  try {
+    const res = await fetch(socketUrl, { method: 'HEAD', signal: AbortSignal.timeout(3000) })
+    console.log(`[startup] Socket server (${socketUrl}): OK (${res.status})`)
+  } catch (err: any) {
+    console.warn(`[startup] Socket server (${socketUrl}): UNREACHABLE — ${err.message}`)
+  }
 }
 
 start()

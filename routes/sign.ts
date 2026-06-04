@@ -13,7 +13,7 @@ const UPLOAD_ACCESS_KEY = process.env.UPLOAD_SERVER_ACCESS_KEY || ''
 const UPLOAD_MODULE     = process.env.UPLOAD_MODULE || 'pdfviewer'
 const UPLOAD_FILEDB     = process.env.UPLOAD_FILEDB || 'filedb'
 
-const SOCKET_SERVER_URL = process.env.SOCKET_SERVER_URL || 'http://192.168.2.15:3001'
+const SOCKET_SERVER_URL = process.env.SOCKET_SERVER_URL ?? ''
 
 async function notifyUploadServer(docId: string): Promise<void> {
   const sigDataPath   = path.join(PDFS_DIR, 'signed', `${docId}.sig.json`)
@@ -116,15 +116,14 @@ router.post('/', async (req: Request, res: Response) => {
 
     updateSession(token, { status: 'signed', signature, certificate })
 
-    console.log('[sign] notifying socket server, channelid:', session.docId)
-    fetch(`${SOCKET_SERVER_URL}/send`, {
+    if (SOCKET_SERVER_URL) fetch(`${SOCKET_SERVER_URL}/send`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         channelid: session.docId,
         message: 'signed'
       })
-    }).then(res => console.log('[sign] socket notify status:', res.status))
+    })?.then(r => console.log('[sign] socket notify status:', r.status))
       .catch((err: Error) => console.error('[sign] socket notify failed:', err.message))
 
     const timestamp = new Date().toISOString()
