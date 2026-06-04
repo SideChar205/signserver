@@ -2,6 +2,7 @@ import 'dotenv/config'
 import { loadPlatformConfig } from './lib/platformConfig'
 import express from 'express'
 import cors from 'cors'
+import os from 'os'
 
 import prepareRouter    from './routes/prepare'
 import signRouter       from './routes/sign'
@@ -16,6 +17,7 @@ import recipientsRouter from './routes/recipients'
 import configRouter     from './routes/config'
 import documentInfoRouter from './routes/documentInfo'
 import batchesRouter       from './routes/batches'
+import healthRouter        from './routes/health'
 
 async function start() {
   await loadPlatformConfig()
@@ -46,6 +48,8 @@ async function start() {
   app.use('/api/document-info', documentInfoRouter)
   app.use('/api/batches',       batchesRouter)
 
+  app.use('/health', healthRouter)
+
   // Platform-routed paths: /{module}/{action} → same handlers
   app.use('/:module/prepare',      prepareRouter)
   app.use('/:module/sign-prepare', signPrepareRouter)
@@ -53,7 +57,18 @@ async function start() {
   app.use('/:module/poll',         pollRouter)
 
   app.listen(Number(PORT), '0.0.0.0', () => {
-    console.log(`Signing server running on http://0.0.0.0:${PORT}`)
+    const nets = os.networkInterfaces()
+    const addresses: string[] = []
+    for (const ifaces of Object.values(nets)) {
+      for (const iface of ifaces ?? []) {
+        if (iface.family === 'IPv4' && !iface.internal) addresses.push(iface.address)
+      }
+    }
+    console.log('─'.repeat(52))
+    console.log(`  Signing server started`)
+    console.log(`  Local:    http://localhost:${PORT}`)
+    addresses.forEach(ip => console.log(`  Network:  http://${ip}:${PORT}`))
+    console.log('─'.repeat(52))
     testConnections()
   })
 }
