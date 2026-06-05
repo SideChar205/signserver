@@ -80,7 +80,7 @@ async function testConnections() {
   // Test upload server
   try {
     const res = await fetch(uploadUrl, { method: 'HEAD', signal: AbortSignal.timeout(3000) })
-    console.log(`[startup] Upload server (${uploadUrl}): OK (${res.status})`)
+    console.log(`[startup] Upload server (${uploadUrl}): REACHABLE (${res.status})`)
   } catch (err: any) {
     console.warn(`[startup] Upload server (${uploadUrl}): UNREACHABLE — ${err.message}`)
   }

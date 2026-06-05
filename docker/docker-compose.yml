@@ -1,7 +1,7 @@
 # docker-compose up
 services:
   signserver:
-    image: platform-signserver:latest
+    image: 192.168.2.22:5000/platform-signserver:latest
     container_name: signserver
     restart: unless-stopped
     ports:

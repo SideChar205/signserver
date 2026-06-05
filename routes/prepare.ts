@@ -17,6 +17,13 @@ router.all('/', async (req: Request, res: Response) => {
   if (!docId) return res.status(400).json({ error: 'docId query parameter is required' })
 
   try {
+    const uploadUrl = process.env.UPLOAD_SERVER_URL || 'http://localhost:9004'
+    const module    = module_ || process.env.UPLOAD_MODULE || 'pdfviewer'
+    const filedb    = fileds_ || process.env.UPLOAD_FILEDB || 'filedb'
+    console.log(`[prepare] docId=${docId}`)
+    console.log(`[prepare] source: ${uploadUrl}/file/${module}/${filedb}/${docId}`)
+    console.log(`[prepare] PDFS_DIR: ${PDFS_DIR}`)
+
     const pdfTitle = await resolveTitle(docId)
     await registerDocument(docId, pdfTitle)
 

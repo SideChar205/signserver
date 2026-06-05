@@ -1,4 +1,5 @@
 const PLATFORM_SERVER_URI = process.env.PLATFORM_SERVER_URI
+const ACCESS_KEY          = process.env.ACCESS_KEY ?? ''
 
 interface SigningServerConf {
   plaftformDb?: string
@@ -18,8 +19,11 @@ export async function loadPlatformConfig(): Promise<void> {
   }
 
   try {
-    const res = await fetch(`${PLATFORM_SERVER_URI}/servers/signingserver`)
+    const res = await fetch(`${PLATFORM_SERVER_URI}/servers/signingserver`, {
+      headers: { 'x-access-key': ACCESS_KEY },
+    })
     if (!res.ok) {
+      console.warn(`[platformConfig] platform server returned ${PLATFORM_SERVER_URI}`)
       console.warn(`[platformConfig] platform server returned ${res.status} — using .env values`)
       return
     }
