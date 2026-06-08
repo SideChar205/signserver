@@ -1,8 +1,9 @@
 // In-memory config — populated at startup from the platform server
 const _config = { filedb: '', module: '', platformDb: '' }
 
-// Cached fileserver URL — fetched once from the platform server
+// Cached URLs — fetched once from the platform server
 let _fileserverUrl: string | null = null
+let _appserverUrl:  string | null = null
 
 export const getPlatformServerUri = () => process.env.PLATFORM_SERVER_URI ?? ''
 export const getAccessKey         = () => process.env.PLATFORM_ACCESS_KEY ?? ''
@@ -36,11 +37,33 @@ export async function getFileserverUrl(): Promise<string> {
   return _fileserverUrl
 }
 
-export async function callAppserver(action: string, body: Record<string, any>): Promise<any> {
+async function getAppserverUrl(): Promise<string> {
+  if (_appserverUrl) return _appserverUrl
+
   const base = getPlatformServerUri()
   if (!base) throw new Error('PLATFORM_SERVER_URI is not set')
 
-  const url = `${base}/appserver/${getModule()}/${action}`
+  console.log(`[platformConfig] getAppserverUrl — fetching from: ${base}/servers/appserver`)
+
+  const res = await fetch(`${base}/servers/appserver`, {
+    headers: { 'x-access-key': getAccessKey() },
+  })
+
+  console.log(`[platformConfig] getAppserverUrl — response status: ${res.status}`)
+  if (!res.ok) throw new Error(`Failed to resolve appserver URL (${res.status})`)
+
+  const data = await res.json() as { serverPath?: string; url?: string }
+  const raw  = data?.serverPath || data?.url
+  if (!raw) throw new Error('appserver URL not configured in servers collection')
+
+  _appserverUrl = raw.replace(/\/$/, '')
+  console.log(`[platformConfig] getAppserverUrl — resolved: ${_appserverUrl}`)
+  return _appserverUrl
+}
+
+export async function callAppserver(action: string, body: Record<string, any>): Promise<any> {
+  const base = await getAppserverUrl()
+  const url  = `${base}/${getModule()}/${action}`
   console.log(`[platformConfig] callAppserver: ${url}`)
 
   const res  = await fetch(url, {
