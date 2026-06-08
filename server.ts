@@ -32,6 +32,7 @@ async function start() {
   }))
 
   app.use(express.json({ limit: '50mb' }))
+  app.use(express.static('public'))
 
   // Standard routes
   app.use('/api/prepare',       prepareRouter)
@@ -69,33 +70,7 @@ async function start() {
     console.log(`  Local:    http://localhost:${PORT}`)
     addresses.forEach(ip => console.log(`  Network:  http://${ip}:${PORT}`))
     console.log('─'.repeat(52))
-    testConnections()
   })
-}
-
-async function testConnections() {
-  const uploadUrl = process.env.UPLOAD_SERVER_URL || 'http://localhost:9004'
-  const socketUrl = process.env.SOCKET_SERVER_URL || ''
-
-  // Test upload server
-  try {
-    const res = await fetch(uploadUrl, { method: 'HEAD', signal: AbortSignal.timeout(3000) })
-    console.log(`[startup] Upload server (${uploadUrl}): REACHABLE (${res.status})`)
-  } catch (err: any) {
-    console.warn(`[startup] Upload server (${uploadUrl}): UNREACHABLE — ${err.message}`)
-  }
-
-  // Test socket server
-  if (!socketUrl) {
-    console.warn('[startup] Socket server: NOT CONFIGURED (set SOCKET_SERVER_URL in .env)')
-    return
-  }
-  try {
-    const res = await fetch(socketUrl, { method: 'HEAD', signal: AbortSignal.timeout(3000) })
-    console.log(`[startup] Socket server (${socketUrl}): OK (${res.status})`)
-  } catch (err: any) {
-    console.warn(`[startup] Socket server (${socketUrl}): UNREACHABLE — ${err.message}`)
-  }
 }
 
 start()

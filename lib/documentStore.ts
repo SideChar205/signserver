@@ -1,18 +1,11 @@
-import { ObjectId } from 'mongodb'
-import { getDb } from './mongodb'
+import { callAppserver } from './platformConfig'
 
-const COLLECTION        = 'documents'
-const BATCHES_COLLECTION = 'batches'
+const SCHEMA         = 'documents'
+const BATCH_SCHEMA   = 'batches'
 
 export const DOC_TYPES = [
-  'Permit',
-  'Resolution',
-  'Ordinance',
-  'HR Document',
-  'Contract',
-  'Memo',
-  'Certificate',
-  'Other',
+  'Permit', 'Resolution', 'Ordinance', 'HR Document',
+  'Contract', 'Memo', 'Certificate', 'Other',
 ] as const
 export type DocType = typeof DOC_TYPES[number]
 
@@ -34,7 +27,6 @@ export interface SignerEntry {
 }
 
 export interface DocumentRecord {
-  _id?: ObjectId
   title: string
   type: 'pdf'
   fileid: string
@@ -45,7 +37,6 @@ export interface DocumentRecord {
 }
 
 export interface BatchRecord {
-  _id?: ObjectId
   id: string
   title: string
   recipientId: string
@@ -61,83 +52,69 @@ export function restoreExpoPrefix(token: string): string {
   return `ExponentPushToken${token}`
 }
 
+function genId(): string {
+  return Math.random().toString(36).slice(2) + Date.now().toString(36)
+}
+
+function toList(result: any): any[] {
+  return Array.isArray(result) ? result : (result?.list ?? result?.data ?? [])
+}
+
+// ── Documents ────────────────────────────────────────────────────────────────
+
 export async function registerDocument(fileid: string, title: string): Promise<void> {
-  const db = await getDb()
-  await db.collection(COLLECTION).updateOne(
-    { fileid },
-    { $setOnInsert: { title, type: 'pdf', fileid } },
-    { upsert: true },
-  )
+  await callAppserver('mongo/upsert', {
+    schemaname: SCHEMA,
+    filter:     { fileid },
+    data:       { title, type: 'pdf', fileid },
+  })
 }
 
 export async function addSignerToDocument({
-  fileid,
-  title,
-  signer,
-  role = 'approver',
-  rawToken,
-  docType,
-  module,
-  fileds,
-  batchId,
-  batchTitle,
+  fileid, title, signer, role = 'approver', rawToken,
+  docType, module, fileds, batchId, batchTitle,
 }: {
-  fileid: string
-  title: string
-  signer: string
-  role?: string
-  rawToken: string
-  docType?: string
-  module?: string
-  fileds?: string
-  batchId?: string
-  batchTitle?: string
+  fileid: string; title: string; signer: string; role?: string
+  rawToken: string; docType?: string; module?: string; fileds?: string
+  batchId?: string; batchTitle?: string
 }): Promise<string> {
-  const db = await getDb()
-  const signerId = new ObjectId().toString()
+  const signerId = genId()
 
   const entry: SignerEntry = {
-    id: signerId,
+    id:          signerId,
     recipientId: signer,
     signer,
     role,
-    token: stripExpoPrefix(rawToken),
-    status: 'pending',
-    createdAt: new Date(),
+    token:       stripExpoPrefix(rawToken),
+    status:      'pending',
+    createdAt:   new Date(),
     ...(batchId    ? { batchId }    : {}),
     ...(batchTitle ? { batchTitle } : {}),
   }
 
-  await db.collection(COLLECTION).updateOne(
-    { fileid },
-    { $setOnInsert: { title, type: 'pdf', fileid, ...(docType ? { docType } : {}), ...(module ? { module } : {}), ...(fileds ? { fileds } : {}) } },
-    { upsert: true },
-  )
+  // Upsert the document record
+  await callAppserver('mongo/upsert', {
+    schemaname: SCHEMA,
+    filter:     { fileid },
+    data:       {
+      title, type: 'pdf', fileid,
+      ...(docType ? { docType } : {}),
+      ...(module  ? { module }  : {}),
+      ...(fileds  ? { fileds }  : {}),
+    },
+  })
 
-  // Update docType/module/fileds if provided and not already set
-  if (docType) {
-    await db.collection(COLLECTION).updateOne(
-      { fileid, docType: { $exists: false } },
-      { $set: { docType } },
-    )
-  }
-  if (module) {
-    await db.collection(COLLECTION).updateOne(
-      { fileid, module: { $exists: false } },
-      { $set: { module } },
-    )
-  }
-  if (fileds) {
-    await db.collection(COLLECTION).updateOne(
-      { fileid, fileds: { $exists: false } },
-      { $set: { fileds } },
-    )
-  }
+  // Fetch current doc, append signer, update
+  const result = await callAppserver('mongo/list', { schemaname: SCHEMA, filter: { fileid }, paging: { limit: 1 } })
+  const doc    = toList(result)[0]
+  const signers: SignerEntry[] = doc?.signers ?? []
+  signers.push(entry)
 
-  await db.collection(COLLECTION).updateOne(
-    { fileid },
-    { $push: { signers: entry } } as any,
-  )
+  await callAppserver('mongo/update', {
+    schemaname: SCHEMA,
+    filter:     { fileid },
+    data:       { signers },
+  })
 
   return signerId
 }
@@ -145,156 +122,226 @@ export async function addSignerToDocument({
 export async function getSignerEntries(signer: string): Promise<
   Array<SignerEntry & { docId: string; pdfTitle: string; docType?: string; module?: string; fileds?: string }>
 > {
-  const db = await getDb()
-  const docs = await db
-    .collection(COLLECTION)
-    .find({ 'signers.recipientId': signer })
-    .toArray()
+  const result = await callAppserver('mongo/list', {
+    schemaname: SCHEMA,
+    filter:     { 'signers.recipientId': signer },
+  })
 
-  const result: Array<SignerEntry & { docId: string; pdfTitle: string; docType?: string; module?: string; fileds?: string }> = []
+  const docs = toList(result)
+  const entries: Array<SignerEntry & { docId: string; pdfTitle: string; docType?: string; module?: string; fileds?: string }> = []
 
   for (const doc of docs) {
     for (const s of (doc.signers ?? []) as SignerEntry[]) {
       if (s.recipientId === signer) {
-        result.push({ ...s, docId: doc.fileid, pdfTitle: doc.title, docType: doc.docType, module: doc.module, fileds: doc.fileds })
+        entries.push({ ...s, docId: doc.fileid, pdfTitle: doc.title, docType: doc.docType, module: doc.module, fileds: doc.fileds })
       }
     }
   }
 
-  result.sort((a, b) => {
+  return entries.sort((a, b) => {
     const aTime = a.createdAt ? new Date(a.createdAt).getTime() : 0
     const bTime = b.createdAt ? new Date(b.createdAt).getTime() : 0
     return bTime - aTime
   })
-  return result
 }
 
-// ── Batch operations ────────────────────────────────────────────────
+// ── Batch operations ─────────────────────────────────────────────────────────
 
-export async function createBatch({
-  title,
-  recipientId,
-  messageIds,
-  id,
-}: {
-  title: string
-  recipientId: string
-  messageIds: string[]
-  id?: string
+export async function createBatch({ title, recipientId, messageIds, id }: {
+  title: string; recipientId: string; messageIds: string[]; id?: string
 }): Promise<string> {
-  const db      = await getDb()
-  const batchId = id || new ObjectId().toString()
-  await db.collection(BATCHES_COLLECTION).insertOne({
+  const batchId = id || genId()
+  await callAppserver('mongo/create', {
+    schemaname:  BATCH_SCHEMA,
     id:          batchId,
     title,
     recipientId,
     messageIds,
-    createdAt:   new Date(),
+    createdAt:   new Date().toISOString(),
   })
   return batchId
 }
 
 export async function getBatchesForRecipient(recipientId: string): Promise<BatchRecord[]> {
-  const db = await getDb()
-  const rows = await db
-    .collection(BATCHES_COLLECTION)
-    .find({ recipientId })
-    .sort({ createdAt: -1 })
-    .toArray()
-  return rows as unknown as BatchRecord[]
+  const result = await callAppserver('mongo/list', {
+    schemaname: BATCH_SCHEMA,
+    filter:     { recipientId },
+    orderby:    'createdAt desc',
+  })
+  return toList(result) as BatchRecord[]
 }
 
-// ── Status updates (unchanged) ───────────────────────────────────
+export async function backfillBatchId(messageIds: string[], batchId: string, batchTitle: string): Promise<void> {
+  const result = await callAppserver('mongo/list', {
+    schemaname: SCHEMA,
+    filter:     { 'signers.id': { $in: messageIds } },
+  })
+  const docs = toList(result)
+
+  for (const doc of docs) {
+    const signers: SignerEntry[] = (doc.signers ?? []).map((s: SignerEntry) =>
+      messageIds.includes(s.id) ? { ...s, batchId, batchTitle } : s,
+    )
+    await callAppserver('mongo/update', {
+      schemaname: SCHEMA,
+      filter:     { fileid: doc.fileid },
+      data:       { signers },
+    })
+  }
+}
+
+export async function addMessagesToBatch(batchId: string, messageIds: string[]): Promise<{ title: string } | null> {
+  const result = await callAppserver('mongo/list', {
+    schemaname: BATCH_SCHEMA,
+    filter:     { id: batchId },
+    paging:     { limit: 1 },
+  })
+  const batch = toList(result)[0]
+  if (!batch) return null
+
+  const existing: string[] = batch.messageIds ?? []
+  const merged = Array.from(new Set([...existing, ...messageIds]))
+
+  await callAppserver('mongo/update', {
+    schemaname: BATCH_SCHEMA,
+    filter:     { id: batchId },
+    data:       { messageIds: merged },
+  })
+
+  return { title: batch.title }
+}
+
+// ── Status updates ────────────────────────────────────────────────────────────
 
 export async function updateSignerStatusById(signerId: string): Promise<void> {
-  const db = await getDb()
-  await db.collection(COLLECTION).updateOne(
-    { 'signers.id': signerId },
-    {
-      $set:   { 'signers.$.date': new Date().toISOString().split('T')[0] },
-      $unset: { 'signers.$.status': '', 'signers.$.createdAt': '', 'signers.$.signedAt': '' },
-    },
+  const result = await callAppserver('mongo/list', {
+    schemaname: SCHEMA,
+    filter:     { 'signers.id': signerId },
+    paging:     { limit: 1 },
+  })
+  const doc = toList(result)[0]
+  if (!doc) return
+
+  const signers: SignerEntry[] = (doc.signers ?? []).map((s: SignerEntry) =>
+    s.id === signerId
+      ? { ...s, date: new Date().toISOString().split('T')[0], status: undefined, createdAt: undefined, signedAt: undefined }
+      : s,
   )
+
+  await callAppserver('mongo/update', {
+    schemaname: SCHEMA,
+    filter:     { fileid: doc.fileid },
+    data:       { signers },
+  })
 }
 
 export async function updateSignerStatusByDoc(fileid: string, signer: string): Promise<void> {
-  const db = await getDb()
-  await db.collection(COLLECTION).updateMany(
-    { fileid, signers: { $exists: true } },
-    {
-      $set:   { 'signers.$[elem].date': new Date().toISOString().split('T')[0] },
-      $unset: {
-        'signers.$[elem].status':    '',
-        'signers.$[elem].createdAt': '',
-        'signers.$[elem].signedAt':  '',
-      },
-    },
-    { arrayFilters: [{ $or: [{ 'elem.signer': signer }, { 'elem.recipientId': signer }], 'elem.status': 'pending' }] },
-  )
+  const result = await callAppserver('mongo/list', {
+    schemaname: SCHEMA,
+    filter:     { fileid },
+    paging:     { limit: 1 },
+  })
+  const doc = toList(result)[0]
+  if (!doc) return
+
+  const today = new Date().toISOString().split('T')[0]
+  const signers: SignerEntry[] = (doc.signers ?? []).map((s: SignerEntry) => {
+    const matches = (s.signer === signer || s.recipientId === signer) && s.status === 'pending'
+    return matches
+      ? { ...s, date: today, status: undefined, createdAt: undefined, signedAt: undefined }
+      : s
+  })
+
+  await callAppserver('mongo/update', {
+    schemaname: SCHEMA,
+    filter:     { fileid },
+    data:       { signers },
+  })
 }
 
 export async function removeSignerEntry(signerId: string): Promise<void> {
-  const db = await getDb()
-  await db.collection(COLLECTION).updateOne(
-    { 'signers.id': signerId },
-    { $pull: { signers: { id: signerId } } } as any,
-  )
+  const result = await callAppserver('mongo/list', {
+    schemaname: SCHEMA,
+    filter:     { 'signers.id': signerId },
+    paging:     { limit: 1 },
+  })
+  const doc = toList(result)[0]
+  if (!doc) return
+
+  const signers: SignerEntry[] = (doc.signers ?? []).filter((s: SignerEntry) => s.id !== signerId)
+
+  await callAppserver('mongo/update', {
+    schemaname: SCHEMA,
+    filter:     { fileid: doc.fileid },
+    data:       { signers },
+  })
 }
 
 export async function recordSigningDetails(
   fileid: string,
   signerCN: string,
-  details: {
-    fullName: string
-    position: string
-    slotLabel: string
-    docHash: string
-    timestamp: string
-  },
+  details: { fullName: string; position: string; slotLabel: string; docHash: string; timestamp: string },
 ): Promise<void> {
-  const db = await getDb()
   console.log('[recordSigningDetails] fileid:', fileid, 'signerCN:', signerCN)
 
-  const result = await db.collection(COLLECTION).updateMany(
-    { fileid, signers: { $exists: true } },
-    {
-      $set: {
-        'signers.$[elem].signer':   details.fullName,
-        'signers.$[elem].role':     details.slotLabel,
-        'signers.$[elem].date':     new Date(details.timestamp).toISOString().split('T')[0],
-        'signers.$[elem].position': details.position,
-        'signers.$[elem].docHash':  details.docHash,
-        'signers.$[elem].method':   'requested',
-      },
-      $unset: {
-        'signers.$[elem].status':    '',
-        'signers.$[elem].createdAt': '',
-        'signers.$[elem].signedAt':  '',
-        'signers.$[elem].fullName':  '',
-      },
-    },
-    { arrayFilters: [{ $or: [{ 'elem.signer': signerCN }, { 'elem.recipientId': signerCN }], 'elem.status': 'pending' }] },
-  )
+  const result = await callAppserver('mongo/list', {
+    schemaname: SCHEMA,
+    filter:     { fileid },
+    paging:     { limit: 1 },
+  })
+  const doc = toList(result)[0]
 
-  console.log('[recordSigningDetails] updateMany — matched:', result.matchedCount, 'modified:', result.modifiedCount)
+  const today   = new Date(details.timestamp).toISOString().split('T')[0]
+  let   updated = false
 
-  if (result.modifiedCount === 0) {
-    await db.collection(COLLECTION).updateOne(
-      { fileid },
-      {
-        $push: {
-          signers: {
-            id:       new ObjectId().toString(),
-            signer:   signerCN,
-            role:     details.slotLabel,
-            token:    '',
-            method:   'direct',
-            date:     new Date(details.timestamp).toISOString().split('T')[0],
-            position: details.position,
-            docHash:  details.docHash,
-          },
-        },
-      } as any,
-    )
+  let signers: SignerEntry[] = (doc?.signers ?? []).map((s: SignerEntry) => {
+    const matches = (s.signer === signerCN || s.recipientId === signerCN) && s.status === 'pending'
+    if (!matches) return s
+    updated = true
+    return {
+      ...s,
+      signer:    details.fullName,
+      role:      details.slotLabel,
+      date:      today,
+      position:  details.position,
+      docHash:   details.docHash,
+      method:    'requested' as const,
+      status:    undefined,
+      createdAt: undefined,
+      signedAt:  undefined,
+      fullName:  undefined,
+    }
+  })
+
+  if (!updated) {
+    console.log('[recordSigningDetails] no pending signer matched — appending new entry')
+    signers.push({
+      id:       genId(),
+      signer:   signerCN,
+      role:     details.slotLabel,
+      token:    '',
+      method:   'direct',
+      date:     today,
+      position: details.position,
+      docHash:  details.docHash,
+    })
+  }
+
+  if (doc) {
+    await callAppserver('mongo/update', {
+      schemaname: SCHEMA,
+      filter:     { fileid },
+      data:       { signers },
+    })
+    console.log('[recordSigningDetails] updated, matched entry:', updated)
+  } else {
+    await callAppserver('mongo/create', {
+      schemaname: SCHEMA,
+      fileid,
+      title:      fileid,
+      type:       'pdf',
+      signers,
+    })
+    console.log('[recordSigningDetails] document not found — created new record')
   }
 }

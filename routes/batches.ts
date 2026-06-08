@@ -1,7 +1,7 @@
 import { Router, Request, Response } from 'express'
 import {
   addSignerToDocument, createBatch, getBatchesForRecipient,
-  getSignerEntries, restoreExpoPrefix,
+  getSignerEntries, restoreExpoPrefix, backfillBatchId, addMessagesToBatch,
 } from '../lib/documentStore'
 import { getPushToken } from '../lib/pushTokenStore'
 import { resolveTitle, looksLikeUuid } from '../lib/resolveTitle'
@@ -9,7 +9,6 @@ import { resolveTitle, looksLikeUuid } from '../lib/resolveTitle'
 const router = Router()
 
 // POST /api/batches
-// Body: { title, recipientId, documents: [] }  — documents may be empty (mobile-created batch)
 router.post('/', async (req: Request, res: Response) => {
   const { title, recipientId, documents } = req.body
 
@@ -44,17 +43,9 @@ router.post('/', async (req: Request, res: Response) => {
 
     const createdBatchId = await createBatch({ title, recipientId, messageIds, id: clientId })
 
-    // Backfill batchId onto signer entries only when there are docs
     if (messageIds.length > 0) {
-      const { getDb } = await import('../lib/mongodb')
-      const db = await getDb()
-      await db.collection('documents').updateMany(
-        { 'signers.id': { $in: messageIds } },
-        { $set: { 'signers.$[elem].batchId': createdBatchId } },
-        { arrayFilters: [{ 'elem.id': { $in: messageIds } }] },
-      )
+      await backfillBatchId(messageIds, createdBatchId, title)
 
-      // Push notification for batch with docs
       if (rawToken) {
         fetch('https://exp.host/--/api/v2/push/send', {
           method: 'POST',
@@ -85,9 +76,8 @@ router.post('/', async (req: Request, res: Response) => {
 })
 
 // PATCH /api/batches/:id/documents
-// Body: { messageIds: string[] }  — adds existing signer-entry IDs into the batch
 router.patch('/:id/documents', async (req: Request, res: Response) => {
-  const batchId    = req.params.id
+  const batchId        = req.params.id
   const { messageIds } = req.body
 
   if (!Array.isArray(messageIds) || messageIds.length === 0) {
@@ -95,29 +85,10 @@ router.patch('/:id/documents', async (req: Request, res: Response) => {
   }
 
   try {
-    const { getDb } = await import('../lib/mongodb')
-    const db = await getDb()
-
-    const batch = await db.collection('batches').findOne({ id: batchId })
+    const batch = await addMessagesToBatch(batchId, messageIds)
     if (!batch) return res.status(404).json({ error: 'Batch not found' })
 
-    // Add message IDs to the batch (no duplicates)
-    await db.collection('batches').updateOne(
-      { id: batchId },
-      { $addToSet: { messageIds: { $each: messageIds } } } as any,
-    )
-
-    // Stamp batchId and batchTitle onto the signer entries
-    await db.collection('documents').updateMany(
-      { 'signers.id': { $in: messageIds } },
-      {
-        $set: {
-          'signers.$[elem].batchId':    batchId,
-          'signers.$[elem].batchTitle': batch.title,
-        },
-      },
-      { arrayFilters: [{ 'elem.id': { $in: messageIds } }] },
-    )
+    await backfillBatchId(messageIds, batchId, batch.title)
 
     res.json({ ok: true, batchId, addedCount: messageIds.length })
   } catch (error) {
@@ -147,7 +118,6 @@ router.get('/', async (req: Request, res: Response) => {
         totalCount,
         pendingCount,
         signedCount:  totalCount - pendingCount,
-        // empty batch is always 'pending' (user still needs to add docs)
         status:       totalCount === 0 || pendingCount > 0 ? 'pending' : 'signed',
         documents:    docs.map((m) => ({
           messageId: m.id,

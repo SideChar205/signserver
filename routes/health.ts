@@ -22,7 +22,6 @@ router.get('/', (_req: Request, res: Response) => {
     certs_dir: fs.existsSync(CERTS_DIR),
     p12_configured: !!process.env.P12_PASSWORD,
     upload_server_configured: !!process.env.UPLOAD_SERVER_URL,
-    socket_server_configured: !!process.env.SOCKET_SERVER_URL,
   }
 
   const allOk = Object.values(checks).every(Boolean)
