@@ -6,8 +6,9 @@ import { createSession } from '../lib/sessions'
 import { getDocumentHash, SIGNATURE_SLOTS } from '../lib/pdfSigner'
 import { registerDocument } from '../lib/documentStore'
 import { resolveTitle } from '../lib/resolveTitle'
+import { getFileserverUrl, getModule, getFiledb, getSigningServerUrl } from '../lib/platformConfig'
 
-const router  = Router()
+const router   = Router()
 const PDFS_DIR = process.env.PDFS_DIR || path.join(process.cwd(), 'pdfs')
 
 router.all('/', async (req: Request, res: Response) => {
@@ -16,15 +17,28 @@ router.all('/', async (req: Request, res: Response) => {
   const fileds_ = (req.query.fileds  ?? req.body?.fileds)  as string | undefined
   if (!docId) return res.status(400).json({ error: 'docId query parameter is required' })
 
-  try {
-    const uploadUrl = process.env.UPLOAD_SERVER_URL || 'http://localhost:9004'
-    const module    = module_ || process.env.UPLOAD_MODULE || 'pdfviewer'
-    const filedb    = fileds_ || process.env.UPLOAD_FILEDB || 'filedb'
-    console.log(`[prepare] docId=${docId}`)
-    console.log(`[prepare] source: ${uploadUrl}/file/${module}/${filedb}/${docId}`)
-    console.log(`[prepare] PDFS_DIR: ${PDFS_DIR}`)
+  console.log(`[prepare] ── incoming request ──────────────────`)
+  console.log(`[prepare] docId    = ${docId}`)
+  console.log(`[prepare] module_  = ${module_ ?? '(from config)'}`)
+  console.log(`[prepare] fileds_  = ${fileds_ ?? '(from config)'}`)
 
+  try {
+    const base   = await getFileserverUrl()
+    const module = module_ || getModule()
+    const filedb = fileds_ || getFiledb()
+    const serverUrl = getSigningServerUrl()
+
+    console.log(`[prepare] fileserver = ${base}`)
+    console.log(`[prepare] module     = ${module}`)
+    console.log(`[prepare] filedb     = ${filedb}`)
+    console.log(`[prepare] serverUrl  = ${serverUrl}`)
+    console.log(`[prepare] source PDF = ${base}/file/${module}/${filedb}/${docId}`)
+    console.log(`[prepare] PDFS_DIR   = ${PDFS_DIR}`)
+
+    console.log(`[prepare] resolving title...`)
     const pdfTitle = await resolveTitle(docId)
+    console.log(`[prepare] pdfTitle = ${pdfTitle}`)
+
     await registerDocument(docId, pdfTitle)
 
     const sigDataPath = path.join(PDFS_DIR, 'signed', `${docId}.sig.json`)
@@ -33,20 +47,32 @@ router.all('/', async (req: Request, res: Response) => {
       try {
         const raw = JSON.parse(fs.readFileSync(sigDataPath, 'utf8'))
         if (Array.isArray(raw)) signedSlotIndices = raw.map((s: any) => s.slotIndex)
+        console.log(`[prepare] already signed slots = ${JSON.stringify(signedSlotIndices)}`)
       } catch { /* ignore */ }
+    } else {
+      console.log(`[prepare] no sig.json found — document not yet signed`)
     }
 
     const nextSlotIndex = SIGNATURE_SLOTS.findIndex((_, i) => !signedSlotIndices.includes(i))
-    if (nextSlotIndex === -1) return res.json({ allSigned: true })
+    if (nextSlotIndex === -1) {
+      console.log(`[prepare] all slots signed — returning allSigned: true`)
+      return res.json({ allSigned: true })
+    }
+    console.log(`[prepare] next slot index = ${nextSlotIndex} (${SIGNATURE_SLOTS[nextSlotIndex]?.label})`)
 
-    const slot      = SIGNATURE_SLOTS[nextSlotIndex]
-    const docHash   = await getDocumentHash(docId, module_, fileds_)
-    const token     = createSession(docId, docHash, nextSlotIndex, undefined, module_, fileds_)
-    const serverUrl = process.env.SERVER_URL || 'http://localhost:4000'
+    const slot    = SIGNATURE_SLOTS[nextSlotIndex]
+    console.log(`[prepare] computing document hash...`)
+    const docHash = await getDocumentHash(docId, module_, fileds_)
+    console.log(`[prepare] docHash = ${docHash}`)
+
+    const token = createSession(docId, docHash, nextSlotIndex, undefined, module_, fileds_)
+    console.log(`[prepare] session token = ${token}`)
 
     const payload = JSON.stringify({ token, docHash, docId, serverUrl, pdfTitle })
+    console.log(`[prepare] QR payload = ${payload}`)
 
     const qrCodeDataUrl = await QRCode.toDataURL(payload, { width: 300, margin: 2, errorCorrectionLevel: 'M' })
+    console.log(`[prepare] QR code generated ✓`)
 
     res.json({
       qrCode: qrCodeDataUrl, token, docHash, expiresIn: 600,

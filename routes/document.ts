@@ -2,10 +2,10 @@ import { Router, Request, Response } from 'express'
 import fs from 'fs'
 import path from 'path'
 import { overlaySignaturePlaceholders } from '../lib/pdfSigner'
+import { getFileserverUrl, getModule, getFiledb, getAccessKey } from '../lib/platformConfig'
 
-const router            = Router()
-const PDFS_DIR          = process.env.PDFS_DIR          || path.join(process.cwd(), 'pdfs')
-const UPLOAD_SERVER_URL = process.env.UPLOAD_SERVER_URL || 'http://localhost:9004'
+const router   = Router()
+const PDFS_DIR = process.env.PDFS_DIR || path.join(process.cwd(), 'pdfs')
 
 router.get('/:id', async (req: Request, res: Response) => {
   const { id } = req.params
@@ -17,10 +17,10 @@ router.get('/:id', async (req: Request, res: Response) => {
   let pdfBytes: Buffer
 
   if (type === 'original') {
-    // Fetch original PDF from the upload server
     try {
-      const upstream = await fetch(`${UPLOAD_SERVER_URL}/file/pdfviewer/filedb/${safeId}`, {
-        headers: { 'x-access-key': process.env.UPLOAD_SERVER_ACCESS_KEY || '' },
+      const base     = await getFileserverUrl()
+      const upstream = await fetch(`${base}/file/${getModule()}/${getFiledb()}/${safeId}`, {
+        headers: { 'x-access-key': getAccessKey() },
       })
       if (!upstream.ok) return res.status(404).json({ error: `Upload server: ${upstream.status}` })
       pdfBytes = Buffer.from(await upstream.arrayBuffer())

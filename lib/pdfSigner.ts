@@ -8,18 +8,19 @@ import fs from 'fs'
 import path from 'path'
 import crypto from 'crypto'
 
-const PDFS_DIR          = process.env.PDFS_DIR          || path.join(process.cwd(), 'pdfs')
-const CERTS_DIR         = process.env.CERTS_DIR         || path.join(process.cwd(), 'certs')
-const UPLOAD_SERVER_URL = process.env.UPLOAD_SERVER_URL || 'http://localhost:9004'
-const UPLOAD_MODULE     = process.env.UPLOAD_MODULE || 'pdfviewer'
-const UPLOAD_FILEDB     = process.env.UPLOAD_FILEDB || 'filedb'
+const PDFS_DIR  = process.env.PDFS_DIR  || path.join(process.cwd(), 'pdfs')
+const CERTS_DIR = process.env.CERTS_DIR || path.join(process.cwd(), 'certs')
+
+import { getFileserverUrl, getModule, getFiledb, getAccessKey } from './platformConfig'
 
 async function fetchOriginalPdf(docId: string, module_?: string | null, fileds_?: string | null): Promise<Buffer> {
-  const mod = module_ || UPLOAD_MODULE
-  const fld = fileds_ || UPLOAD_FILEDB
-  const url = `${UPLOAD_SERVER_URL}/file/${mod}/${fld}/${docId}`
+  const base = await getFileserverUrl()
+  const mod  = module_ || getModule()
+  const fld  = fileds_ || getFiledb()
+  const url  = `${base}/file/${mod}/${fld}/${docId}`
+  console.log(`[pdfSigner] fetchOriginalPdf: ${url}`)
   const res = await fetch(url, {
-    headers: { 'x-access-key': process.env.UPLOAD_SERVER_ACCESS_KEY || '' },
+    headers: { 'x-access-key': getAccessKey() },
   })
   if (!res.ok) throw new Error(`Upload server returned ${res.status} for docId: ${docId} (url: ${url})`)
   return Buffer.from(await res.arrayBuffer())
