@@ -1,5 +1,4 @@
-import { ObjectId } from 'mongodb'
-import { getDb } from './mongodb'
+// import { callAppserver } from './platformConfig'
 
 export interface SigningMessage {
   _id?: string
@@ -11,53 +10,48 @@ export interface SigningMessage {
   signedAt?: Date
 }
 
-export async function createMessage({
-  docId,
-  pdfTitle,
-  recipientId,
-}: {
-  docId: string
-  pdfTitle: string
-  recipientId: string
-}): Promise<string> {
-  const db = await getDb()
-  const result = await db.collection('signing_messages').insertOne({
-    docId,
-    pdfTitle,
-    recipientId,
-    status: 'pending',
-    createdAt: new Date(),
-  })
-  return result.insertedId.toString()
-}
+// export async function createMessage({
+//   docId, pdfTitle, recipientId,
+// }: { docId: string; pdfTitle: string; recipientId: string }): Promise<string> {
+//   const result = await callAppserver('mongo/create', {
+//     schemaname: 'signing_messages',
+//     docId, pdfTitle, recipientId,
+//     status:    'pending',
+//     createdAt: new Date().toISOString(),
+//   })
+//   return result?._id ?? result?.objid ?? ''
+// }
 
-export async function getMessages(recipientId: string): Promise<SigningMessage[]> {
-  const db = await getDb()
-  const docs = await db
-    .collection('signing_messages')
-    .find({ recipientId })
-    .sort({ createdAt: -1 })
-    .toArray()
-  return docs.map((doc) => ({ ...doc, _id: doc._id.toString() })) as SigningMessage[]
-}
+// export async function getMessages(recipientId: string): Promise<SigningMessage[]> {
+//   const result = await callAppserver('mongo/list', {
+//     schemaname: 'signing_messages',
+//     filter:     { recipientId },
+//     orderby:    'createdAt desc',
+//   })
+//   const list: any[] = Array.isArray(result) ? result : (result?.list ?? [])
+//   return list as SigningMessage[]
+// }
 
-export async function deleteMessage(id: string): Promise<void> {
-  const db = await getDb()
-  await db.collection('signing_messages').deleteOne({ _id: new ObjectId(id) })
-}
+// export async function deleteMessage(id: string): Promise<void> {
+//   await callAppserver('mongo/delete', {
+//     schemaname: 'signing_messages',
+//     filter:     { _id: id },
+//   })
+// }
 
-export async function updateMessageStatus(id: string, status: 'signed'): Promise<void> {
-  const db = await getDb()
-  await db.collection('signing_messages').updateOne(
-    { _id: new ObjectId(id) },
-    { $set: { status, signedAt: new Date() } },
-  )
-}
+// export async function updateMessageStatus(id: string, status: 'signed'): Promise<void> {
+//   await callAppserver('mongo/update', {
+//     schemaname: 'signing_messages',
+//     filter:     { _id: id },
+//     data:       { status, signedAt: new Date().toISOString() },
+//   })
+// }
 
-export async function updateMessageStatusByDoc(docId: string, recipientId: string): Promise<void> {
-  const db = await getDb()
-  await db.collection('signing_messages').updateMany(
-    { docId, recipientId, status: 'pending' },
-    { $set: { status: 'signed', signedAt: new Date() } },
-  )
-}
+// export async function updateMessageStatusByDoc(docId: string, recipientId: string): Promise<void> {
+//   await callAppserver('mongo/update', {
+//     schemaname: 'signing_messages',
+//     filter:     { docId, recipientId, status: 'pending' },
+//     data:       { status: 'signed', signedAt: new Date().toISOString() },
+//     multi:      true,
+//   })
+// }

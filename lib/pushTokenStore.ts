@@ -1,24 +1,33 @@
-import { getDb } from './mongodb'
+// import { callAppserver } from './platformConfig'
 
-const COLLECTION = 'documents'
+const SCHEMA = 'push_tokens'
 
 export async function savePushToken(recipientId: string, token: string): Promise<void> {
-  const db = await getDb()
-  await db.collection(COLLECTION).updateOne(
-    { type: 'token', recipientId },
-    { $set: { type: 'token', recipientId, token, updatedAt: new Date() } },
-    { upsert: true },
-  )
+//   await callAppserver('mongo/upsert', {
+//     schemaname: SCHEMA,
+//     filter:     { recipientId },
+//     data:       { recipientId, token, updatedAt: new Date().toISOString() },
+//   })
 }
 
 export async function getPushToken(recipientId: string): Promise<string | null> {
-  const db = await getDb()
-  const doc = await db.collection(COLLECTION).findOne({ type: 'token', recipientId })
-  return doc?.token ?? null
+//   const result = await callAppserver('mongo/list', {
+//     schemaname: SCHEMA,
+//     filter:     { recipientId },
+//     paging:     { limit: 1 },
+//   })
+//   const list: any[] = Array.isArray(result) ? result : (result?.list ?? [])
+//   return list[0]?.token ?? null
+return [] as any
 }
 
 export async function getAllRecipients(): Promise<string[]> {
-  const db = await getDb()
-  const docs = await db.collection(COLLECTION).find({ type: 'token' }).toArray()
-  return docs.map((d) => d.recipientId as string).filter(Boolean)
+//   const result = await callAppserver('mongo/list', {
+//     schemaname: SCHEMA,
+//     filter:     {},
+//   })
+//   const list: any[] = Array.isArray(result) ? result : (result?.list ?? [])
+//   return list.map((d: any) => d.recipientId as string).filter(Boolean)
+
+return [] as any
 }

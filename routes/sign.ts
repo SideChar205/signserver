@@ -1,164 +1,214 @@
-import { Router, Request, Response } from 'express'
-import forge from 'node-forge'
-import fs from 'fs'
-import path from 'path'
-import { getSession, updateSession } from '../lib/sessions'
-import { embedSignature, embedClientSignature, SIGNATURE_SLOTS } from '../lib/pdfSigner'
-import { recordSigningDetails } from '../lib/documentStore'
-import { pendingPolls } from '../lib/pendingPolls'
-import { publishSigningComplete } from '../lib/redisPublisher'
+import { Request, Response, Router } from "express";
+import fs from "fs";
+import forge from "node-forge";
+import path from "path";
+import { recordSigningDetails } from "../lib/documentStore";
+import { embedClientSignature, embedSignature, SIGNATURE_SLOTS } from "../lib/pdfSigner";
+import { pendingPolls } from "../lib/pendingPolls";
+import { getAccessKey, getFiledb, getFileserverUrl, getModule } from "../lib/platformConfig";
+import { getSession, updateSession } from "../lib/sessions";
 
-const PDFS_DIR          = process.env.PDFS_DIR          || path.join(process.cwd(), 'pdfs')
-const UPLOAD_SERVER_URL = process.env.UPLOAD_SERVER_URL || 'http://localhost:9004'
-const UPLOAD_ACCESS_KEY = process.env.UPLOAD_SERVER_ACCESS_KEY || ''
-const UPLOAD_MODULE     = process.env.UPLOAD_MODULE || 'pdfviewer'
-const UPLOAD_FILEDB     = process.env.UPLOAD_FILEDB || 'filedb'
+const PDFS_DIR = process.env.PDFS_DIR || path.join(process.cwd(), "pdfs");
+const PLATFORM_SERVER_URI = process.env.PLATFORM_SERVER_URI || "";
+const PLATFORM_ACCESS_KEY = process.env.PLATFORM_ACCESS_KEY || "";
 
-const SOCKET_SERVER_URL = process.env.SOCKET_SERVER_URL || 'http://192.168.2.15:3001'
-
-async function notifyUploadServer(docId: string): Promise<void> {
-  const sigDataPath   = path.join(PDFS_DIR, 'signed', `${docId}.sig.json`)
-  const signedPdfPath = path.join(PDFS_DIR, 'signed', `${docId}.pdf`)
-
-  console.log('[notifyUploadServer] sigDataPath exists:', fs.existsSync(sigDataPath))
-  console.log('[notifyUploadServer] signedPdfPath exists:', fs.existsSync(signedPdfPath))
-
-  if (!fs.existsSync(sigDataPath) || !fs.existsSync(signedPdfPath)) return
-
-  // Fetch original filename so PATCH doesn't overwrite it with the docId
-  let originalName = `${docId}.pdf`
-  try {
-    const metaRes = await fetch(`${UPLOAD_SERVER_URL}/dir/${UPLOAD_MODULE}/${UPLOAD_FILEDB}`, {
-      method:  'POST',
-      headers: { 'Content-Type': 'application/json', 'x-access-key': UPLOAD_ACCESS_KEY },
-      body:    JSON.stringify({ filter: { _id: docId }, paging: { limit: 1 } }),
-    })
-    if (metaRes.ok) {
-      const meta = await metaRes.json() as any
-      originalName = meta?.files?.[0]?.originalName ?? originalName
-      console.log('[notifyUploadServer] resolved originalName:', originalName)
-    }
-  } catch { /* keep fallback */ }
-
-  // Step 1: Replace the original file on the upload server with the signed PDF
-  const formData = new FormData()
-  const blob     = new Blob([fs.readFileSync(signedPdfPath)], { type: 'application/pdf' })
-  formData.append('file', blob, originalName)
-
-  const patchUrl = `${UPLOAD_SERVER_URL}/file/${UPLOAD_MODULE}/${UPLOAD_FILEDB}/${docId}`
-  console.log('[notifyUploadServer] PATCHing to:', patchUrl)
-
-  const patchRes = await fetch(patchUrl, {
-    method: 'PATCH',
-    headers: { 'x-access-key': UPLOAD_ACCESS_KEY },
-    body: formData,
-  })
-  console.log('[notifyUploadServer] PATCH status:', patchRes.status)
-
-  // await fetch(`${UPLOAD_SERVER_URL}/file/${UPLOAD_MODULE}/${UPLOAD_FILEDB}/${docId}`, {
-  //   method: 'PATCH',
-  //   headers: { 'x-access-key': UPLOAD_ACCESS_KEY },
-  //   body: formData,
-  // })
-
-  // Step 2: PATCH signers onto the same record — fileId = docId (same record now holds signed PDF)
-  const raw          = JSON.parse(fs.readFileSync(sigDataPath, 'utf8'))
-  const sigDataArray = Array.isArray(raw) ? raw : [raw]
-
-  const signers = sigDataArray.map((s: any) => ({
-    signer:   s.fullName,
-    role:     SIGNATURE_SLOTS[s.slotIndex]?.label ?? `Slot ${s.slotIndex}`,
-    date:     s.timestamp.slice(0, 10),
-    position: s.position,
-    docHash:  s.docHash,
-  }))
-
-  const signersPatchRes = await fetch(patchUrl, {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json', 'x-access-key': UPLOAD_ACCESS_KEY },
-    body: JSON.stringify({ signers, status: 'signed' }),
-  })
-  console.log('[notifyUploadServer] signers PATCH status:', signersPatchRes.status)
-
-  // await fetch(`${UPLOAD_SERVER_URL}/file/${UPLOAD_MODULE}/${UPLOAD_FILEDB}/${docId}`, {
-  //   method: 'PATCH',
-  //   headers: { 'Content-Type': 'application/json', 'x-access-key': UPLOAD_ACCESS_KEY },
-  //   body: JSON.stringify({ signers }),
-  // })
-}
-
-const router = Router()
-
-router.post('/', async (req: Request, res: Response) => {
-  const { token, signature, certificate, fullName, position, signatureImage } = req.body
-
-  if (!token || !signature || !certificate) {
-    return res.status(400).json({ error: 'token, signature, and certificate are all required' })
+async function updateSignedRecordInDb(docId: string, signers: any[]): Promise<void> {
+  if (!PLATFORM_SERVER_URI) {
+    console.warn("[sign] PLATFORM_SERVER_URI not set — skipping DB update");
+    return;
   }
 
-  const session = getSession(token)
-  if (!session) return res.status(404).json({ error: 'Session not found or has expired' })
-  if (session.status === 'signed') return res.status(409).json({ error: 'Document has already been signed' })
+  try {
+    const action = `${getModule()}/mongo/update`;
+    const resolveUrl = `${PLATFORM_SERVER_URI}/server/apis/${action}`;
+    console.log(`[sign] resolving update endpoint: ${resolveUrl}`);
+
+    const resolveRes = await fetch(resolveUrl, {
+      headers: { "x-access-key": PLATFORM_ACCESS_KEY },
+    });
+    console.log(`[sign] resolve status: ${resolveRes.status}`);
+    if (!resolveRes.ok) throw new Error(`Failed to resolve update endpoint (${resolveRes.status})`);
+
+    const { url, method } = (await resolveRes.json()) as { url: string; method?: string };
+    console.log(`[sign] update endpoint resolved: ${method ?? "POST"} ${url}`);
+
+    const res = await fetch(url, {
+      method: (method ?? "POST").toUpperCase(),
+      headers: { "Content-Type": "application/json", "x-access-key": PLATFORM_ACCESS_KEY },
+      body: JSON.stringify({
+        schemaname: getFiledb(),
+        filter: { _id: docId },
+        data: { status: "signed", signers },
+      }),
+    });
+    console.log(`[sign] DB update response: ${res.status}`);
+    if (!res.ok) {
+      const text = await res.text();
+      throw new Error(`Update failed (${res.status}): ${text}`);
+    }
+  } catch (err) {
+    console.error("[sign] updateSignedRecordInDb failed:", (err as Error).message);
+  }
+}
+
+async function notifyUploadServer(docId: string): Promise<void> {
+  const sigDataPath = path.join(PDFS_DIR, "signed", `${docId}.sig.json`);
+  const signedPdfPath = path.join(PDFS_DIR, "signed", `${docId}.pdf`);
+
+  console.log("[notifyUploadServer] sigDataPath exists:", fs.existsSync(sigDataPath));
+  console.log("[notifyUploadServer] signedPdfPath exists:", fs.existsSync(signedPdfPath));
+
+  if (!fs.existsSync(sigDataPath) || !fs.existsSync(signedPdfPath)) return;
+
+  const base = await getFileserverUrl();
+  const mod = getModule();
+  const fld = getFiledb();
+  const key = getAccessKey();
+
+  let originalName = `${docId}.pdf`;
+  try {
+    const metaRes = await fetch(`${base}/dir/${mod}/${fld}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-access-key": key },
+      body: JSON.stringify({ filter: { _id: docId }, paging: { limit: 1 } }),
+    });
+    if (metaRes.ok) {
+      const meta = (await metaRes.json()) as any;
+      originalName = meta?.files?.[0]?.originalName ?? originalName;
+      console.log("[notifyUploadServer] resolved originalName:", originalName);
+    }
+  } catch {
+    /* keep fallback */
+  }
+
+  const formData = new FormData();
+  const blob = new Blob([fs.readFileSync(signedPdfPath)], { type: "application/pdf" });
+  formData.append("file", blob, originalName);
+
+  const patchUrl = `${base}/file/${mod}/${fld}/${docId}`;
+  console.log("[notifyUploadServer] PATCHing to:", patchUrl);
+
+  const patchRes = await fetch(patchUrl, {
+    method: "PATCH",
+    headers: { "x-access-key": key },
+    body: formData,
+  });
+  console.log("[notifyUploadServer] PATCH status:", patchRes.status);
+
+  const raw = JSON.parse(fs.readFileSync(sigDataPath, "utf8"));
+  const sigDataArray = Array.isArray(raw) ? raw : [raw];
+
+  const signers = sigDataArray.map((s: any) => ({
+    signer: s.fullName,
+    role: SIGNATURE_SLOTS[s.slotIndex]?.label ?? `Slot ${s.slotIndex}`,
+    date: s.timestamp.slice(0, 10),
+    position: s.position,
+    docHash: s.docHash,
+  }));
+
+  const signersPatchRes = await fetch(patchUrl, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", "x-access-key": key },
+    body: JSON.stringify({ signers, status: "signed" }),
+  });
+  console.log("[notifyUploadServer] signers PATCH status:", signersPatchRes.status);
+}
+
+const router = Router();
+
+router.post("/", async (req: Request, res: Response) => {
+  const { token, signature, certificate, fullName, position, signatureImage } = req.body;
+
+  if (!token || !signature || !certificate) {
+    return res.status(400).json({ error: "token, signature, and certificate are all required" });
+  }
+
+  const session = getSession(token);
+  if (!session) return res.status(404).json({ error: "Session not found or has expired" });
+  if (session.status === "signed") return res.status(409).json({ error: "Document has already been signed" });
 
   try {
     if (session.prePreparedPdf && session.cmsDer && session.pendingSlotDataJson) {
-      const pdf = session.prePreparedPdf
-      const byteRangeMatch = pdf.toString('latin1').match(/\/ByteRange \[(\d+) (\d+) (\d+) (\d+)\]/)
-      if (!byteRangeMatch) throw new Error('ByteRange not found in pre-prepared PDF')
-      const byteRange = [1, 2, 3, 4].map(i => parseInt(byteRangeMatch[i]))
+      const pdf = session.prePreparedPdf;
+      const byteRangeMatch = pdf.toString("latin1").match(/\/ByteRange \[(\d+) (\d+) (\d+) (\d+)\]/);
+      if (!byteRangeMatch) throw new Error("ByteRange not found in pre-prepared PDF");
+      const byteRange = [1, 2, 3, 4].map((i) => parseInt(byteRangeMatch[i]));
       await embedClientSignature(
-        session.docId, signature, session.certPem ?? certificate,
-        session.prePreparedPdf, byteRange, session.pendingSlotDataJson,
-        session.cmsDer, session.signedAttrsDer,
-      )
+        session.docId,
+        signature,
+        session.certPem ?? certificate,
+        session.prePreparedPdf,
+        byteRange,
+        session.pendingSlotDataJson,
+        session.cmsDer,
+        session.signedAttrsDer,
+      );
     } else {
-      await embedSignature(session.docId, session.slotIndex, signature, certificate, fullName, position, signatureImage)
+      await embedSignature(
+        session.docId,
+        session.slotIndex,
+        signature,
+        certificate,
+        fullName,
+        position,
+        signatureImage,
+      );
     }
 
-    updateSession(token, { status: 'signed', signature, certificate })
+    updateSession(token, { status: "signed", signature, certificate });
 
-    publishSigningComplete(session.docId)
-      .catch((err: Error) => console.error('[sign] redis notify failed:', err.message))
-
-    console.log('[sign] notifying socket server, channelid:', session.docId)
-    fetch(`${SOCKET_SERVER_URL}/send`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        channelid: session.docId,
-        message: 'signed'
-      })
-    }).then(res => console.log('[sign] socket notify status:', res.status))
-      .catch((err: Error) => console.error('[sign] socket notify failed:', err.message))
-
-    const timestamp = new Date().toISOString()
-    const slotLabel = SIGNATURE_SLOTS[session.slotIndex]?.label ?? `Slot ${session.slotIndex}`
-    let signerCN = fullName?.trim() || 'Unknown'
+    const timestamp = new Date().toISOString();
+    const slotLabel = SIGNATURE_SLOTS[session.slotIndex]?.label ?? `Slot ${session.slotIndex}`;
+    let signerCN = fullName?.trim() || "Unknown";
     try {
-      const cert = forge.pki.certificateFromPem(certificate)
-      signerCN = cert.subject.getField('CN')?.value ?? signerCN
-    } catch { /* fall back */ }
+      const cert = forge.pki.certificateFromPem(certificate);
+      signerCN = cert.subject.getField("CN")?.value ?? signerCN;
+    } catch {
+      /* fall back */
+    }
 
     recordSigningDetails(session.docId, signerCN, {
       fullName: signerCN,
-      position: session.position?.trim() || position?.trim() || '',
-      slotLabel, docHash: session.docHash, timestamp,
-    }).catch((err: Error) => console.error('[sign] recordSigningDetails failed:', err.message))
+      position: session.position?.trim() || position?.trim() || "",
+      slotLabel,
+      docHash: session.docHash,
+      timestamp,
+    }).catch((err: Error) => console.error("[sign] recordSigningDetails failed:", err.message));
 
-    notifyUploadServer(session.docId)
-      .catch((err: Error) => console.error('[sign] notifyUploadServer failed:', err.message))
+    const sigDataPath = path.join(PDFS_DIR, "signed", `${session.docId}.sig.json`);
+    const signers = fs.existsSync(sigDataPath)
+      ? (() => {
+          const raw = JSON.parse(fs.readFileSync(sigDataPath, "utf8"));
+          const arr = Array.isArray(raw) ? raw : [raw];
+          return arr.map((s: any) => ({
+            signer: s.fullName,
+            role: SIGNATURE_SLOTS[s.slotIndex]?.label ?? `Slot ${s.slotIndex}`,
+            date: s.timestamp.slice(0, 10),
+            position: s.position,
+            docHash: s.docHash,
+          }));
+        })()
+      : [{ signer: signerCN, role: slotLabel, date: timestamp.slice(0, 10), position, docHash: session.docHash }];
+
+    notifyUploadServer(session.docId).catch((err: Error) =>
+      console.error("[sign] notifyUploadServer failed:", err.message),
+    );
+
+    updateSignedRecordInDb(session.docId, signers).catch((err: Error) =>
+      console.error("[sign] updateSignedRecordInDb failed:", err.message),
+    );
 
     if (pendingPolls.has(token)) {
-      const resolve = pendingPolls.get(token)!
-      pendingPolls.delete(token)
-      resolve({ status: 'signed', docId: session.docId })
+      const resolve = pendingPolls.get(token)!;
+      pendingPolls.delete(token);
+      resolve({ status: "signed", docId: session.docId });
     }
 
-    res.json({ status: 'ok', docId: session.docId })
+    res.json({ status: "ok", docId: session.docId });
   } catch (error) {
-    console.error('[sign] Error:', (error as Error).message)
-    res.status(500).json({ error: (error as Error).message })
+    console.error("[sign] Error:", (error as Error).message);
+    res.status(500).json({ error: (error as Error).message });
   }
-})
+});
 
-export default router
+export default router;

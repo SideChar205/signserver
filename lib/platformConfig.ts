@@ -1,98 +1,133 @@
-const PLATFORM_SERVER_URI = process.env.PLATFORM_SERVER_URI
+// In-memory config — populated at startup from the platform server
+const _config = { filedb: "", module: "", platformDb: "", signingServerUrl: "" };
+
+// Cached URLs — fetched once from the platform server
+let _fileserverUrl: string | null = null;
+
+export const getPlatformServerUri = () => {
+  const v = process.env.PLATFORM_SERVER_URI ?? "";
+  console.log(`[platformConfig] getPlatformServerUri = ${v}`);
+  return v;
+};
+
+export const getAccessKey = () => {
+  const v = process.env.PLATFORM_ACCESS_KEY ?? "";
+  console.log(`[platformConfig] getAccessKey = ${v ? "***" : "(empty)"}`);
+  return v;
+};
+
+export const getModule = () => {
+  const v = _config.module || "dsign";
+  console.log(`[platformConfig] getModule = ${v}`);
+  return v;
+};
+
+export const getFiledb = () => {
+  const v = _config.filedb || "";
+  console.log(`[platformConfig] getFiledb = ${v}`);
+  return v;
+};
+
+export const getPlatformDb = () => {
+  const v = _config.platformDb || "";
+  console.log(`[platformConfig] getPlatformDb = ${v ? v : "(empty)"}`);
+  return v;
+};
+
+export const getSigningServerUrl = () => {
+  const v = _config.signingServerUrl || process.env.SERVER_URL || "http://localhost:4000";
+  console.log(`[platformConfig] getSigningServerUrl = ${v}`);
+  return v;
+};
+
+export async function getFileserverUrl(): Promise<string> {
+  if (_fileserverUrl) {
+    console.log(`[platformConfig] getFileserverUrl (cached) = ${_fileserverUrl}`);
+    return _fileserverUrl;
+  }
+
+  const base = process.env.PLATFORM_SERVER_URI ?? "";
+  if (!base) throw new Error("PLATFORM_SERVER_URI is not set");
+
+  console.log(`[platformConfig] getFileserverUrl — fetching from: ${base}/servers/fileserver`);
+
+  const res = await fetch(`${base}/servers/fileserver`, {
+    headers: { "x-access-key": process.env.PLATFORM_ACCESS_KEY ?? "" },
+  });
+
+  console.log(`[platformConfig] getFileserverUrl — response status: ${res.status}`);
+  if (!res.ok) throw new Error(`Failed to resolve fileserver URL (${res.status})`);
+
+  const data = (await res.json()) as { url?: string; serverPath?: string; [key: string]: any };
+  console.log(`[platformConfig] fileserver record = ${JSON.stringify(data, null, 2)}`);
+
+  const raw = data?.url || data?.serverPath;
+  if (!raw) throw new Error("fileserver URL not configured in servers collection");
+
+  _fileserverUrl = raw.replace(/\/$/, "");
+  console.log(`[platformConfig] getFileserverUrl — resolved = ${_fileserverUrl}`);
+  return _fileserverUrl;
+}
 
 interface SigningServerConf {
-  plaftformDb?: string
-  platformDb?:  string
-  filedb?:      string
-  module?:      string
-}
-
-interface ServerRecord {
-  conf?: SigningServerConf
-}
-
-export interface RedisConf {
-  host:      string
-  port:      number
-  password?: string
-}
-
-let redisConf: RedisConf | null = null
-
-export function getRedisConf(): RedisConf {
-  return redisConf ?? {
-    host:     process.env.REDIS_HOST || 'localhost',
-    port:     Number(process.env.REDIS_PORT ?? 6379),
-    password: process.env.REDIS_PASSWORD || undefined,
-  }
-}
-
-async function loadSigningServerConf(): Promise<void> {
-  const res = await fetch(`${PLATFORM_SERVER_URI}/servers/signingserver`)
-  if (!res.ok) {
-    console.warn(`[platformConfig] signingserver config returned ${res.status} — using .env values`)
-    return
-  }
-
-  const record = await res.json() as ServerRecord
-  if (!record?.conf) {
-    console.warn('[platformConfig] signingserver has no conf block — using .env values')
-    return
-  }
-
-  const conf = record.conf
-
-  // plaftformDb is a typo in the DB — support both spellings
-  const mongoUri = conf.platformDb || conf.plaftformDb
-  if (mongoUri) {
-    process.env.MONGODB_URI = mongoUri
-    console.log('[platformConfig] MONGODB_URI loaded from platform server')
-  }
-
-  if (conf.filedb) {
-    process.env.UPLOAD_FILEDB = conf.filedb
-    console.log(`[platformConfig] UPLOAD_FILEDB = ${conf.filedb}`)
-  }
-
-  if (conf.module) {
-    process.env.UPLOAD_MODULE = conf.module
-    console.log(`[platformConfig] UPLOAD_MODULE = ${conf.module}`)
-  }
-}
-
-async function loadNotificationConf(): Promise<void> {
-  const res = await fetch(`${PLATFORM_SERVER_URI}/servers/notification`)
-  if (!res.ok) {
-    console.warn(`[platformConfig] notification config returned ${res.status} — using .env values for Redis`)
-    return
-  }
-
-  const record = await res.json() as { type?: string; conf?: any }
-  if (record?.type !== 'redis' || !record.conf) {
-    console.warn('[platformConfig] servers/notification is not type=redis — using .env values for Redis')
-    return
-  }
-
-  redisConf = {
-    host:     record.conf.host     ?? 'localhost',
-    port:     Number(record.conf.port ?? 6379),
-    password: record.conf.password || undefined,
-  }
-  console.log(`[platformConfig] Redis config loaded from platform server (${redisConf.host}:${redisConf.port})`)
+  platformDb?: string;
+  plaftformDb?: string; // typo in DB — support both spellings
+  filedb?: string;
+  module?: string;
 }
 
 export async function loadPlatformConfig(): Promise<void> {
-  if (!PLATFORM_SERVER_URI) {
-    console.log('[platformConfig] PLATFORM_SERVER_URI not set — using .env values only')
-    return
+  const base = process.env.PLATFORM_SERVER_URI ?? "";
+  if (!base) {
+    console.log("[platformConfig] PLATFORM_SERVER_URI not set — skipping");
+    return;
   }
 
+  console.log(`[platformConfig] loading config from: ${base}/servers/signingserver`);
+
   try {
-    await Promise.all([
-      loadSigningServerConf(),
-      loadNotificationConf(),
-    ])
+    const res = await fetch(`${base}/servers/signingserver`, {
+      headers: { "x-access-key": process.env.PLATFORM_ACCESS_KEY ?? "" },
+    });
+
+    console.log(`[platformConfig] loadPlatformConfig — response status: ${res.status}`);
+    if (!res.ok) {
+      console.warn(`[platformConfig] server returned ${res.status} — skipping`);
+      return;
+    }
+
+    const record = (await res.json()) as { conf?: SigningServerConf; url?: string; serverPath?: string };
+    console.log(`[platformConfig] full server record = ${JSON.stringify(record, null, 2)}`);
+
+    const signingUrl = record?.url || record?.serverPath;
+    if (signingUrl) {
+      _config.signingServerUrl = signingUrl.replace(/\/$/, "");
+      console.log(`[platformConfig] signingServerUrl = ${_config.signingServerUrl}`);
+    }
+
+    const conf = record?.conf;
+    if (!conf) {
+      console.warn("[platformConfig] no conf block — skipping");
+      return;
+    }
+
+    console.log(`[platformConfig] conf block = ${JSON.stringify(conf, null, 2)}`);
+
+    if (conf.filedb) {
+      _config.filedb = conf.filedb;
+      console.log(`[platformConfig] filedb     = ${_config.filedb}`);
+    }
+    if (conf.module) {
+      _config.module = conf.module;
+      console.log(`[platformConfig] module     = ${_config.module}`);
+    }
+    if (conf.platformDb || conf.plaftformDb) {
+      _config.platformDb = conf.platformDb || conf.plaftformDb || "";
+      console.log(`[platformConfig] platformDb = ${_config.platformDb}`);
+    }
+
+    console.log("[platformConfig] config loaded successfully ✓");
   } catch (err) {
-    console.error('[platformConfig] Failed to reach platform server:', (err as Error).message)
+    console.error("[platformConfig] Failed to reach platform server:", (err as Error).message);
   }
 }

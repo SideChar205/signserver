@@ -1,0 +1,18 @@
+# docker-compose up
+services:
+  signserver:
+    image: 192.168.2.22:5000/platform-signserver:latest
+    container_name: signserver
+    restart: unless-stopped
+    ports:
+      - "${PORT:-4000}:4000"
+    env_file:
+      - ../.env
+    volumes:
+      - ../certs:/app/certs
+    # healthcheck:
+    #   test: ["CMD", "wget", "-qO-", "http://192.168.2.155:4000/health"]
+    #   interval: 30s
+    #   timeout: 5s
+    #   retries: 3
+    #   start_period: 10s

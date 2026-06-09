@@ -1,4 +1,4 @@
-import { getDb } from './mongodb'
+// import { callAppserver } from './platformConfig'
 
 export interface SigningLogEntry {
   pdfTitle: string
@@ -11,11 +11,11 @@ export interface SigningLogEntry {
 
 export async function logSigningEvent(entry: SigningLogEntry): Promise<void> {
   try {
-    const db = await getDb()
-    await db.collection('signing_logs').insertOne({
-      ...entry,
-      createdAt: new Date(entry.timestamp),
-    })
+    // await callAppserver('mongo/create', {
+    //   schemaname: 'signing_logs',
+    //   ...entry,
+    //   createdAt: new Date(entry.timestamp).toISOString(),
+    // })
   } catch (err) {
     console.error('[signingLog] Failed to write log entry:', (err as Error).message)
   }

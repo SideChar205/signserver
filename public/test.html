@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Signing Server — Route Tester</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: 'Segoe UI', sans-serif; background: #0f172a; color: #e2e8f0; min-height: 100vh; }
+
+    header {
+      background: #1e293b; border-bottom: 1px solid #334155;
+      padding: 16px 24px; display: flex; align-items: center; gap: 12px;
+    }
+    header h1 { font-size: 1rem; font-weight: 700; color: #f1f5f9; }
+    header span { font-size: 11px; color: #64748b; }
+
+    .config-bar {
+      background: #1e293b; border-bottom: 1px solid #334155;
+      padding: 10px 24px; display: flex; align-items: center; gap: 10px;
+    }
+    .config-bar label { font-size: 11px; color: #94a3b8; white-space: nowrap; }
+    .config-bar input {
+      flex: 1; background: #0f172a; border: 1px solid #334155; border-radius: 6px;
+      color: #e2e8f0; padding: 6px 10px; font-size: 12px;
+    }
+    .config-bar button {
+      background: #3b82f6; color: #fff; border: none; border-radius: 6px;
+      padding: 6px 14px; font-size: 12px; cursor: pointer; white-space: nowrap;
+    }
+
+    .layout { display: flex; height: calc(100vh - 97px); }
+
+    .sidebar {
+      width: 220px; background: #1e293b; border-right: 1px solid #334155;
+      overflow-y: auto; flex-shrink: 0;
+    }
+    .sidebar-group { padding: 10px 12px 4px; font-size: 10px; font-weight: 700;
+      color: #475569; text-transform: uppercase; letter-spacing: 0.08em; }
+    .sidebar-item {
+      display: flex; align-items: center; gap: 8px;
+      padding: 7px 12px; cursor: pointer; font-size: 12px; color: #94a3b8;
+      border-left: 2px solid transparent; transition: all 0.1s;
+    }
+    .sidebar-item:hover { background: #0f172a; color: #e2e8f0; }
+    .sidebar-item.active { background: #0f172a; color: #60a5fa; border-left-color: #3b82f6; }
+    .method-badge {
+      font-size: 9px; font-weight: 800; padding: 1px 5px; border-radius: 3px;
+      flex-shrink: 0;
+    }
+    .GET  { background: #14532d; color: #4ade80; }
+    .POST { background: #1e3a5f; color: #60a5fa; }
+
+    .main { flex: 1; display: flex; flex-direction: column; overflow: hidden; }
+
+    .route-header {
+      padding: 16px 20px 12px; border-bottom: 1px solid #1e293b; background: #0f172a;
+    }
+    .route-title { font-size: 14px; font-weight: 700; color: #f1f5f9; margin-bottom: 4px; }
+    .route-url { font-size: 11px; color: #64748b; font-family: monospace; }
+
+    .route-body { flex: 1; display: flex; overflow: hidden; }
+
+    .params-panel {
+      width: 320px; border-right: 1px solid #1e293b; padding: 16px;
+      overflow-y: auto; display: flex; flex-direction: column; gap: 12px;
+    }
+    .field label { display: block; font-size: 11px; color: #94a3b8; margin-bottom: 4px; }
+    .field input, .field textarea {
+      width: 100%; background: #1e293b; border: 1px solid #334155; border-radius: 6px;
+      color: #e2e8f0; padding: 7px 10px; font-size: 12px; font-family: monospace;
+      resize: vertical;
+    }
+    .field textarea { min-height: 80px; }
+
+    .send-btn {
+      background: #3b82f6; color: #fff; border: none; border-radius: 6px;
+      padding: 9px; font-size: 13px; font-weight: 600; cursor: pointer; width: 100%;
+      margin-top: 4px;
+    }
+    .send-btn:hover { background: #2563eb; }
+    .send-btn:active { background: #1d4ed8; }
+
+    .response-panel { flex: 1; padding: 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
+    .response-status {
+      display: flex; align-items: center; gap: 8px; font-size: 12px;
+    }
+    .status-badge {
+      font-weight: 700; padding: 2px 8px; border-radius: 4px; font-size: 12px;
+    }
+    .s2xx { background: #14532d; color: #4ade80; }
+    .s4xx { background: #7c2d12; color: #fb923c; }
+    .s5xx { background: #450a0a; color: #f87171; }
+    .response-time { color: #64748b; font-size: 11px; }
+
+    pre {
+      background: #1e293b; border: 1px solid #334155; border-radius: 8px;
+      padding: 12px; font-size: 11px; font-family: monospace; overflow-x: auto;
+      white-space: pre-wrap; word-break: break-all; flex: 1;
+      color: #a5f3fc;
+    }
+    .empty-state {
+      flex: 1; display: flex; align-items: center; justify-content: center;
+      color: #334155; font-size: 13px;
+    }
+  </style>
+</head>
+<body>
+
+<header>
+  <h1>⚡ Signing Server Tester</h1>
+  <span>Route debugger</span>
+</header>
+
+<div class="config-bar">
+  <label>Base URL</label>
+  <input id="baseUrl" value="http://localhost:4000" />
+  <label>Doc ID</label>
+  <input id="globalDocId" value="123.pdf" style="max-width:140px" />
+  <label>Recipient</label>
+  <input id="globalRecipient" value="test@example.com" style="max-width:180px" />
+  <button onclick="fillGlobals()">Apply</button>
+</div>
+
+<div class="layout">
+  <div class="sidebar" id="sidebar"></div>
+
+  <div class="main">
+    <div class="route-header">
+      <div class="route-title" id="routeTitle">Select a route</div>
+      <div class="route-url" id="routeUrl">—</div>
+    </div>
+    <div class="route-body">
+      <div class="params-panel" id="paramsPanel"></div>
+      <div class="response-panel" id="responsePanel">
+        <div class="empty-state">Send a request to see the response</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+const ROUTES = [
+  {
+    group: 'General',
+    items: [
+      { label: 'Health', method: 'GET', path: '/health', params: [] },
+      { label: 'Config', method: 'GET', path: '/api/config', params: [] },
+      { label: 'System Docs', method: 'GET', path: '/api/system-docs', params: [] },
+    ]
+  },
+  {
+    group: 'Documents',
+    items: [
+      { label: 'Prepare (QR)', method: 'GET', path: '/api/prepare', params: [
+          { key: 'docId', label: 'Doc ID', query: true, default: '{{docId}}' },
+          { key: 'module', label: 'Module', query: true, default: '' },
+          { key: 'fileds', label: 'Fileds', query: true, default: '' },
+        ]
+      },
+      { label: 'Status', method: 'GET', path: '/api/status', params: [
+          { key: 'docId', label: 'Doc ID', query: true, default: '{{docId}}' },
+        ]
+      },
+      { label: 'Document Info', method: 'GET', path: '/api/document-info', params: [
+          { key: 'docId', label: 'Doc ID', query: true, default: '{{docId}}' },
+        ]
+      },
+      { label: 'Verify', method: 'GET', path: '/api/verify', params: [
+          { key: 'docId', label: 'Doc ID', query: true, default: '{{docId}}' },
+        ]
+      },
+      { label: 'Poll', method: 'GET', path: '/api/poll', params: [
+          { key: 'token', label: 'Token', query: true, default: '' },
+        ]
+      },
+    ]
+  },
+  {
+    group: 'Messages',
+    items: [
+      { label: 'Get Messages', method: 'GET', path: '/api/messages', params: [
+          { key: 'recipientId', label: 'Recipient ID', query: true, default: '{{recipient}}' },
+        ]
+      },
+      { label: 'Create Message', method: 'POST', path: '/api/messages', params: [
+          { key: 'body', label: 'Body (JSON)', textarea: true, default: JSON.stringify({
+              docId: '{{docId}}', pdfTitle: 'Test Document', recipientId: '{{recipient}}'
+            }, null, 2)
+          },
+        ]
+      },
+      { label: 'Mark Signed', method: 'POST', path: '/api/messages/mark-signed', params: [
+          { key: 'body', label: 'Body (JSON)', textarea: true, default: JSON.stringify({
+              docId: '{{docId}}', recipientId: '{{recipient}}'
+            }, null, 2)
+          },
+        ]
+      },
+    ]
+  },
+  {
+    group: 'Batches',
+    items: [
+      { label: 'Get Batches', method: 'GET', path: '/api/batches', params: [
+          { key: 'recipientId', label: 'Recipient ID', query: true, default: '{{recipient}}' },
+        ]
+      },
+      { label: 'Create Batch', method: 'POST', path: '/api/batches', params: [
+          { key: 'body', label: 'Body (JSON)', textarea: true, default: JSON.stringify({
+              title: 'Test Batch', recipientId: '{{recipient}}', documents: []
+            }, null, 2)
+          },
+        ]
+      },
+    ]
+  },
+  {
+    group: 'Push Tokens',
+    items: [
+      { label: 'Save Token', method: 'POST', path: '/api/push-token', params: [
+          { key: 'body', label: 'Body (JSON)', textarea: true, default: JSON.stringify({
+              recipientId: '{{recipient}}', token: 'ExponentPushToken[xxx]'
+            }, null, 2)
+          },
+        ]
+      },
+      { label: 'Get Recipients', method: 'GET', path: '/api/recipients', params: [] },
+    ]
+  },
+]
+
+let activeRoute = null
+
+function getBase() { return document.getElementById('baseUrl').value.replace(/\/$/, '') }
+function getDocId() { return document.getElementById('globalDocId').value }
+function getRecipient() { return document.getElementById('globalRecipient').value }
+
+function fillGlobals() { if (activeRoute) renderRoute(activeRoute) }
+
+function applyGlobals(str) {
+  return str.replace(/\{\{docId\}\}/g, getDocId()).replace(/\{\{recipient\}\}/g, getRecipient())
+}
+
+function buildSidebar() {
+  const sb = document.getElementById('sidebar')
+  sb.innerHTML = ''
+  ROUTES.forEach(group => {
+    const g = document.createElement('div')
+    g.className = 'sidebar-group'
+    g.textContent = group.group
+    sb.appendChild(g)
+    group.items.forEach(route => {
+      const item = document.createElement('div')
+      item.className = 'sidebar-item'
+      item.innerHTML = `<span class="method-badge ${route.method}">${route.method}</span>${route.label}`
+      item.onclick = () => { renderRoute(route); document.querySelectorAll('.sidebar-item').forEach(i => i.classList.remove('active')); item.classList.add('active') }
+      sb.appendChild(item)
+    })
+  })
+}
+
+function renderRoute(route) {
+  activeRoute = route
+  document.getElementById('routeTitle').textContent = route.label
+  document.getElementById('routeUrl').textContent = `${route.method} ${getBase()}${route.path}`
+
+  const panel = document.getElementById('paramsPanel')
+  panel.innerHTML = ''
+
+  const fields = {}
+
+  route.params.forEach(p => {
+    const div = document.createElement('div')
+    div.className = 'field'
+    const label = document.createElement('label')
+    label.textContent = p.label
+    div.appendChild(label)
+
+    const val = applyGlobals(p.default || '')
+    if (p.textarea) {
+      const ta = document.createElement('textarea')
+      ta.id = 'field_' + p.key
+      ta.value = val
+      div.appendChild(ta)
+    } else {
+      const inp = document.createElement('input')
+      inp.id = 'field_' + p.key
+      inp.value = val
+      div.appendChild(inp)
+    }
+    panel.appendChild(div)
+    fields[p.key] = p
+  })
+
+  const btn = document.createElement('button')
+  btn.className = 'send-btn'
+  btn.textContent = `Send ${route.method}`
+  btn.onclick = () => sendRequest(route, fields)
+  panel.appendChild(btn)
+
+  document.getElementById('responsePanel').innerHTML = '<div class="empty-state">Send a request to see the response</div>'
+}
+
+async function sendRequest(route, fields) {
+  const base = getBase()
+  let url = base + route.path
+  let body = null
+  const queryParams = []
+
+  Object.keys(fields).forEach(key => {
+    const p = fields[key]
+    const el = document.getElementById('field_' + key)
+    const val = el?.value ?? ''
+    if (key === 'body') {
+      body = val
+    } else if (p.query && val) {
+      queryParams.push(`${encodeURIComponent(key)}=${encodeURIComponent(val)}`)
+    }
+  })
+
+  if (queryParams.length) url += '?' + queryParams.join('&')
+
+  document.getElementById('responsePanel').innerHTML = '<div class="empty-state">Loading…</div>'
+
+  const start = Date.now()
+  try {
+    const opts = { method: route.method, headers: {} }
+    if (body) {
+      opts.headers['Content-Type'] = 'application/json'
+      opts.body = body
+    }
+    const res = await fetch(url, opts)
+    const elapsed = Date.now() - start
+    const text = await res.text()
+    let formatted = text
+    try { formatted = JSON.stringify(JSON.parse(text), null, 2) } catch {}
+
+    const cls = res.status < 300 ? 's2xx' : res.status < 500 ? 's4xx' : 's5xx'
+    document.getElementById('responsePanel').innerHTML = `
+      <div class="response-status">
+        <span class="status-badge ${cls}">${res.status}</span>
+        <span class="response-time">${elapsed}ms — ${url}</span>
+      </div>
+      <pre>${escapeHtml(formatted)}</pre>
+    `
+  } catch (err) {
+    document.getElementById('responsePanel').innerHTML = `
+      <div class="response-status"><span class="status-badge s5xx">ERR</span></div>
+      <pre>${escapeHtml(err.message)}</pre>
+    `
+  }
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
+}
+
+buildSidebar()
+</script>
+</body>
+</html>
