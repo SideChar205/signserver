@@ -35,7 +35,7 @@ export const getPlatformDb = () => {
 }
 
 export const getSigningServerUrl = () => {
-  const v = _config.signingServerUrl || process.env.SERVER_URL || 'http://localhost:4000'
+  const v = _config.signingServerUrl || process.env.SERVER_URL
   console.log(`[platformConfig] getSigningServerUrl = ${v}`)
   return v
 }
@@ -58,13 +58,12 @@ export async function getFileserverUrl(): Promise<string> {
   console.log(`[platformConfig] getFileserverUrl — response status: ${res.status}`)
   if (!res.ok) throw new Error(`Failed to resolve fileserver URL (${res.status})`)
 
-  const data = await res.json() as { url?: string; serverPath?: string; [key: string]: any }
+  const data = await res.json() as { url?: string; [key: string]: any }
   console.log(`[platformConfig] fileserver record = ${JSON.stringify(data, null, 2)}`)
 
-  const raw = data?.url || data?.serverPath
-  if (!raw) throw new Error('fileserver URL not configured in servers collection')
+  if (!data?.url) throw new Error('fileserver URL not configured in servers collection')
 
-  _fileserverUrl = raw.replace(/\/$/, '')
+  _fileserverUrl = data.url.replace(/\/$/, '')
   console.log(`[platformConfig] getFileserverUrl — resolved = ${_fileserverUrl}`)
   return _fileserverUrl
 }
@@ -96,12 +95,11 @@ export async function loadPlatformConfig(): Promise<void> {
       return
     }
 
-    const record = await res.json() as { conf?: SigningServerConf; url?: string; serverPath?: string }
+    const record = await res.json() as { conf?: SigningServerConf; url?: string }
     console.log(`[platformConfig] full server record = ${JSON.stringify(record, null, 2)}`)
 
-    const signingUrl = record?.url || record?.serverPath
-    if (signingUrl) {
-      _config.signingServerUrl = signingUrl.replace(/\/$/, '')
+    if (record?.url) {
+      _config.signingServerUrl = record.url.replace(/\/$/, '')
       console.log(`[platformConfig] signingServerUrl = ${_config.signingServerUrl}`)
     }
 
