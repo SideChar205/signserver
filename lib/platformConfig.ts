@@ -1,6 +1,21 @@
 // In-memory config — populated at startup from the platform server
 const _config = { filedb: "", module: "", platformDb: "", signingServerUrl: "" };
 
+export interface RedisConf {
+  host:      string
+  port:      number
+  password?: string
+}
+
+let _redisConf: RedisConf | null = null
+
+export const getRedisConf = (): RedisConf =>
+  _redisConf ?? {
+    host:     process.env.REDIS_HOST || 'localhost',
+    port:     Number(process.env.REDIS_PORT ?? 6379),
+    password: process.env.REDIS_PASSWORD || undefined,
+  }
+
 // Cached URLs — fetched once from the platform server
 let _fileserverUrl: string | null = null;
 
@@ -129,5 +144,25 @@ export async function loadPlatformConfig(): Promise<void> {
     console.log("[platformConfig] config loaded successfully ✓");
   } catch (err) {
     console.error("[platformConfig] Failed to reach platform server:", (err as Error).message);
+  }
+
+  // Load Redis config from servers/notification
+  try {
+    const notifRes = await fetch(`${base}/servers/notification`, {
+      headers: { "x-access-key": process.env.PLATFORM_ACCESS_KEY ?? "" },
+    });
+    if (notifRes.ok) {
+      const notif = (await notifRes.json()) as { type?: string; conf?: any };
+      if (notif?.type === 'redis' && notif.conf) {
+        _redisConf = {
+          host:     notif.conf.host     ?? 'localhost',
+          port:     Number(notif.conf.port ?? 6379),
+          password: notif.conf.password || undefined,
+        };
+        console.log(`[platformConfig] Redis config loaded (${_redisConf.host}:${_redisConf.port})`);
+      }
+    }
+  } catch (err) {
+    console.warn("[platformConfig] Could not load Redis config:", (err as Error).message);
   }
 }

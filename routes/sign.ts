@@ -6,6 +6,7 @@ import { recordSigningDetails } from "../lib/documentStore";
 import { embedClientSignature, embedSignature, SIGNATURE_SLOTS } from "../lib/pdfSigner";
 import { pendingPolls } from "../lib/pendingPolls";
 import { getAccessKey, getFiledb, getFileserverUrl, getModule } from "../lib/platformConfig";
+import { publishSigningComplete } from "../lib/redisPublisher";
 import { getSession, updateSession } from "../lib/sessions";
 
 const PDFS_DIR = process.env.PDFS_DIR || path.join(process.cwd(), "pdfs");
@@ -156,6 +157,9 @@ router.post("/", async (req: Request, res: Response) => {
     }
 
     updateSession(token, { status: "signed", signature, certificate });
+
+    publishSigningComplete(session.docId)
+      .catch((err: Error) => console.error("[sign] redis notify failed:", err.message));
 
     const timestamp = new Date().toISOString();
     const slotLabel = SIGNATURE_SLOTS[session.slotIndex]?.label ?? `Slot ${session.slotIndex}`;
