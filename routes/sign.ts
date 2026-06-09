@@ -6,6 +6,7 @@ import { getSession, updateSession } from '../lib/sessions'
 import { embedSignature, embedClientSignature, SIGNATURE_SLOTS } from '../lib/pdfSigner'
 import { recordSigningDetails } from '../lib/documentStore'
 import { pendingPolls } from '../lib/pendingPolls'
+import { publishSigningComplete } from '../lib/redisPublisher'
 
 const PDFS_DIR          = process.env.PDFS_DIR          || path.join(process.cwd(), 'pdfs')
 const UPLOAD_SERVER_URL = process.env.UPLOAD_SERVER_URL || 'http://localhost:9004'
@@ -115,6 +116,9 @@ router.post('/', async (req: Request, res: Response) => {
     }
 
     updateSession(token, { status: 'signed', signature, certificate })
+
+    publishSigningComplete(session.docId)
+      .catch((err: Error) => console.error('[sign] redis notify failed:', err.message))
 
     console.log('[sign] notifying socket server, channelid:', session.docId)
     fetch(`${SOCKET_SERVER_URL}/send`, {
