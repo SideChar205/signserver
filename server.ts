@@ -18,6 +18,7 @@ import configRouter     from './routes/config'
 import documentInfoRouter from './routes/documentInfo'
 import batchesRouter       from './routes/batches'
 import healthRouter        from './routes/health'
+import certImportRouter    from './routes/certImport'
 
 async function start() {
   await loadPlatformConfig()
@@ -49,7 +50,8 @@ async function start() {
   app.use('/api/document-info', documentInfoRouter)
   app.use('/api/batches',       batchesRouter)
 
-  app.use('/health', healthRouter)
+  app.use('/health',           healthRouter)
+  app.use('/api/cert-import',   certImportRouter)
 
   // Platform-routed paths: /{module}/{action} → same handlers
   app.use('/:module/prepare',      prepareRouter)
