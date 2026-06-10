@@ -113,6 +113,10 @@ async function notifyUploadServer(docId: string): Promise<void> {
     body: JSON.stringify({ signers, status: "signed" }),
   });
   console.log("[notifyUploadServer] signers PATCH status:", signersPatchRes.status);
+
+  // Clean up temp files — no longer needed after successful upload
+  try { fs.unlinkSync(signedPdfPath); } catch {}
+  try { fs.unlinkSync(sigDataPath); } catch {}
 }
 
 const router = Router();
@@ -158,9 +162,6 @@ router.post("/", async (req: Request, res: Response) => {
 
     updateSession(token, { status: "signed", signature, certificate });
 
-    publishSigningComplete(session.docId)
-      .catch((err: Error) => console.error("[sign] redis notify failed:", err.message));
-
     const timestamp = new Date().toISOString();
     const slotLabel = SIGNATURE_SLOTS[session.slotIndex]?.label ?? `Slot ${session.slotIndex}`;
     let signerCN = fullName?.trim() || "Unknown";
@@ -194,13 +195,14 @@ router.post("/", async (req: Request, res: Response) => {
         })()
       : [{ signer: signerCN, role: slotLabel, date: timestamp.slice(0, 10), position, docHash: session.docHash }];
 
-    notifyUploadServer(session.docId).catch((err: Error) =>
-      console.error("[sign] notifyUploadServer failed:", err.message),
-    );
-
-    updateSignedRecordInDb(session.docId, signers).catch((err: Error) =>
-      console.error("[sign] updateSignedRecordInDb failed:", err.message),
-    );
+    // Wait for both file upload AND DB status update before notifying platform-web.
+    // This ensures mongo/read returns status="signed" when the page re-fetches.
+    Promise.all([
+      notifyUploadServer(session.docId),
+      updateSignedRecordInDb(session.docId, signers),
+    ])
+      .then(() => publishSigningComplete(session.docId))
+      .catch((err: Error) => console.error("[sign] upload/notify failed:", err.message));
 
     if (pendingPolls.has(token)) {
       const resolve = pendingPolls.get(token)!;
