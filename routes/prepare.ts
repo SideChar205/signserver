@@ -6,7 +6,7 @@ import { createSession } from '../lib/sessions'
 import { getDocumentHash, SIGNATURE_SLOTS } from '../lib/pdfSigner'
 import { registerDocument } from '../lib/documentStore'
 import { resolveTitle } from '../lib/resolveTitle'
-import { getFileserverUrl, getModule, getFiledb, getSigningServerUrl } from '../lib/platformConfig'
+import { getFileserverUrl, getModule, getFiledb } from '../lib/platformConfig'
 
 const router   = Router()
 const PDFS_DIR = process.env.PDFS_DIR || path.join(process.cwd(), 'pdfs')
@@ -26,12 +26,10 @@ router.all('/', async (req: Request, res: Response) => {
     const base   = await getFileserverUrl()
     const module = module_ || getModule()
     const filedb = fileds_ || getFiledb()
-    const serverUrl = getSigningServerUrl()
 
     console.log(`[prepare] fileserver = ${base}`)
     console.log(`[prepare] module     = ${module}`)
     console.log(`[prepare] filedb     = ${filedb}`)
-    console.log(`[prepare] serverUrl  = ${serverUrl}`)
     console.log(`[prepare] source PDF = ${base}/file/${module}/${filedb}/${docId}`)
     console.log(`[prepare] PDFS_DIR   = ${PDFS_DIR}`)
 
@@ -68,7 +66,7 @@ router.all('/', async (req: Request, res: Response) => {
     const token = createSession(docId, docHash, nextSlotIndex, undefined, module_, fileds_)
     console.log(`[prepare] session token = ${token}`)
 
-    const payload = JSON.stringify({ token, docHash, docId, serverUrl, pdfTitle })
+    const payload = JSON.stringify({ token, docHash, docId, pdfTitle })
     console.log(`[prepare] QR payload = ${payload}`)
 
     const qrCodeDataUrl = await QRCode.toDataURL(payload, { width: 300, margin: 2, errorCorrectionLevel: 'M' })
