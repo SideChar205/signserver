@@ -1,6 +1,7 @@
 import { Request, Response, Router } from "express";
 import fs from "fs";
 import forge from "node-forge";
+import os from "os";
 import path from "path";
 import { recordSigningDetails } from "../lib/documentStore";
 import { embedClientSignature, embedSignature, SIGNATURE_SLOTS } from "../lib/pdfSigner";
@@ -9,7 +10,7 @@ import { getAccessKey, getFiledb, getFileserverUrl, getModule } from "../lib/pla
 import { publishSigningComplete } from "../lib/redisPublisher";
 import { getSession, updateSession } from "../lib/sessions";
 
-const PDFS_DIR = process.env.PDFS_DIR || path.join(process.cwd(), "pdfs");
+const PDFS_DIR = path.join(os.tmpdir(), 'dsign-temp');
 const PLATFORM_SERVER_URI = process.env.PLATFORM_SERVER_URI || "";
 const PLATFORM_ACCESS_KEY = process.env.PLATFORM_ACCESS_KEY || "";
 
@@ -53,13 +54,17 @@ async function updateSignedRecordInDb(docId: string, signers: any[]): Promise<vo
 }
 
 async function notifyUploadServer(docId: string): Promise<void> {
-  const sigDataPath = path.join(PDFS_DIR, "signed", `${docId}.sig.json`);
-  const signedPdfPath = path.join(PDFS_DIR, "signed", `${docId}.pdf`);
+  const sigDataPath = path.join(PDFS_DIR, `${docId}.sig.json`);
+  const signedPdfPath = path.join(PDFS_DIR, `${docId}.pdf`);
 
-  console.log("[notifyUploadServer] sigDataPath exists:", fs.existsSync(sigDataPath));
-  console.log("[notifyUploadServer] signedPdfPath exists:", fs.existsSync(signedPdfPath));
+  console.log("[notifyUploadServer] PDFS_DIR:", PDFS_DIR);
+  console.log("[notifyUploadServer] sigDataPath:", sigDataPath, "exists:", fs.existsSync(sigDataPath));
+  console.log("[notifyUploadServer] signedPdfPath:", signedPdfPath, "exists:", fs.existsSync(signedPdfPath));
 
-  if (!fs.existsSync(sigDataPath) || !fs.existsSync(signedPdfPath)) return;
+  if (!fs.existsSync(sigDataPath) || !fs.existsSync(signedPdfPath)) {
+    console.warn("[notifyUploadServer] missing files — skipping upload");
+    return;
+  }
 
   const base = await getFileserverUrl();
   const mod = getModule();
@@ -100,11 +105,12 @@ async function notifyUploadServer(docId: string): Promise<void> {
   const sigDataArray = Array.isArray(raw) ? raw : [raw];
 
   const signers = sigDataArray.map((s: any) => ({
-    signer: s.fullName,
-    role: SIGNATURE_SLOTS[s.slotIndex]?.label ?? `Slot ${s.slotIndex}`,
-    date: s.timestamp.slice(0, 10),
-    position: s.position,
-    docHash: s.docHash,
+    signer:         s.fullName,
+    role:           SIGNATURE_SLOTS[s.slotIndex]?.label ?? `Slot ${s.slotIndex}`,
+    date:           s.timestamp.slice(0, 10),
+    position:       s.position,
+    docHash:        s.docHash,
+    signatureImage: s.signatureImage ?? null,
   }));
 
   const signersPatchRes = await fetch(patchUrl, {
@@ -114,9 +120,26 @@ async function notifyUploadServer(docId: string): Promise<void> {
   });
   console.log("[notifyUploadServer] signers PATCH status:", signersPatchRes.status);
 
-  // Clean up temp files — no longer needed after successful upload
+  // Upload sig.json — strip .pdf extension from docId to avoid sanitization issues
+  const sigBaseName = docId.replace(/\.[^.]+$/, '');
+  const sigFileName = `${sigBaseName}.sig.json`;
+  const sigFormData = new FormData();
+  const sigBlob = new Blob([fs.readFileSync(sigDataPath)], { type: "application/json" });
+  sigFormData.append("file", sigBlob, sigFileName);
+  const sigUploadRes = await fetch(`${base}/upload/${mod}/${fld}?name=${sigBaseName}.sig`, {
+    method: "POST",
+    headers: { "x-access-key": key },
+    body: sigFormData,
+  });
+  console.log("[notifyUploadServer] sig.json upload status:", sigUploadRes.status);
+  if (sigUploadRes.ok) {
+    const uploaded = await sigUploadRes.json() as any;
+    console.log("[notifyUploadServer] sig.json uploaded id:", uploaded?._id);
+  }
+
+  // Clean up both local temp files — fileserver is now the source of truth
   try { fs.unlinkSync(signedPdfPath); } catch {}
-  try { fs.unlinkSync(sigDataPath); } catch {}
+  try { fs.unlinkSync(sigDataPath);   } catch {}
 }
 
 const router = Router();
@@ -186,11 +209,12 @@ router.post("/", async (req: Request, res: Response) => {
           const raw = JSON.parse(fs.readFileSync(sigDataPath, "utf8"));
           const arr = Array.isArray(raw) ? raw : [raw];
           return arr.map((s: any) => ({
-            signer: s.fullName,
-            role: SIGNATURE_SLOTS[s.slotIndex]?.label ?? `Slot ${s.slotIndex}`,
-            date: s.timestamp.slice(0, 10),
-            position: s.position,
-            docHash: s.docHash,
+            signer:         s.fullName,
+            role:           SIGNATURE_SLOTS[s.slotIndex]?.label ?? `Slot ${s.slotIndex}`,
+            date:           s.timestamp.slice(0, 10),
+            position:       s.position,
+            docHash:        s.docHash,
+            signatureImage: s.signatureImage ?? null,
           }));
         })()
       : [{ signer: signerCN, role: slotLabel, date: timestamp.slice(0, 10), position, docHash: session.docHash }];

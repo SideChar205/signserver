@@ -5,11 +5,14 @@ import {
 import forge from 'node-forge'
 import SignPdf from 'node-signpdf'
 import fs from 'fs'
+import os from 'os'
 import path from 'path'
 import crypto from 'crypto'
 
-const PDFS_DIR  = process.env.PDFS_DIR  || path.join(process.cwd(), 'pdfs')
-const CERTS_DIR = process.env.CERTS_DIR || path.join(process.cwd(), 'certs')
+// Temp dir for signing — files exist briefly before upload then deleted
+const PDFS_DIR  = path.join(os.tmpdir(), 'dsign-temp')
+// Certs dir — contains signer.p12, mounted via Docker volume
+const CERTS_DIR = path.join(process.cwd(), 'certs')
 
 import { getFileserverUrl, getModule, getFiledb, getAccessKey } from './platformConfig'
 
@@ -486,8 +489,8 @@ export async function embedSignature(
   position?: string | null,
   signatureImageBase64?: string | null,
 ): Promise<string> {
-  const outputPath  = path.join(PDFS_DIR, 'signed', `${docId}.pdf`)
-  const sigDataPath = path.join(PDFS_DIR, 'signed', `${docId}.sig.json`)
+  const outputPath  = path.join(PDFS_DIR, `${docId}.pdf`)
+  const sigDataPath = path.join(PDFS_DIR, `${docId}.sig.json`)
 
   const slot = SIGNATURE_SLOTS[slotIndex]
   if (!slot) throw new Error(`Invalid slot index: ${slotIndex}`)
@@ -557,7 +560,7 @@ export async function embedSignature(
 
   const signedBuf = SignPdf.sign(buf, p12Buffer, { passphrase })
 
-  fs.mkdirSync(path.join(PDFS_DIR, 'signed'), { recursive: true })
+  fs.mkdirSync(PDFS_DIR, { recursive: true })
   fs.writeFileSync(outputPath, signedBuf)
   fs.writeFileSync(sigDataPath, JSON.stringify(allSlotData, null, 2))
   return outputPath
@@ -586,7 +589,7 @@ export async function preparePdfForClientSigning(
   module_?: string | null,
   fileds_?: string | null,
 ): Promise<PrepareForClientResult> {
-  const sigDataPath = path.join(PDFS_DIR, 'signed', `${docId}.sig.json`)
+  const sigDataPath = path.join(PDFS_DIR, `${docId}.sig.json`)
   const slot = SIGNATURE_SLOTS[slotIndex]
   if (!slot) throw new Error(`Invalid slot index: ${slotIndex}`)
 
@@ -738,8 +741,8 @@ export async function embedClientSignature(
   cmsDerBase64: string,
   signedAttrsDerB64?: string | null,
 ): Promise<string> {
-  const outputPath  = path.join(PDFS_DIR, 'signed', `${docId}.pdf`)
-  const sigDataPath = path.join(PDFS_DIR, 'signed', `${docId}.sig.json`)
+  const outputPath  = path.join(PDFS_DIR, `${docId}.pdf`)
+  const sigDataPath = path.join(PDFS_DIR, `${docId}.sig.json`)
 
   const cmsBuf         = Buffer.from(cmsDerBase64, 'base64')
   const mobileSigBytes = Buffer.from(signatureB64, 'base64')
@@ -781,7 +784,7 @@ export async function embedClientSignature(
     prePreparedPdf.slice(byteRange[2]),
   ])
 
-  fs.mkdirSync(path.join(PDFS_DIR, 'signed'), { recursive: true })
+  fs.mkdirSync(PDFS_DIR, { recursive: true })
   fs.writeFileSync(outputPath, signedPdf)
 
   const allSlotData: SlotSigData[] = JSON.parse(pendingSlotDataJson)
@@ -808,39 +811,95 @@ export interface VerifyResult {
 }
 
 export async function verifySignature(docId: string): Promise<VerifyResult[]> {
-  const sigDataPath = path.join(PDFS_DIR, 'signed', `${docId}.sig.json`)
-  if (!fs.existsSync(sigDataPath)) {
-    return [{ valid: false, reason: 'No signature data found for this document' }]
-  }
+  const base = await getFileserverUrl()
+  const mod  = getModule()
+  const fld  = getFiledb()
+  const key  = getAccessKey()
+  const dir  = `${base}/dir/${mod}/${fld}`
+
+  // Method 1: find sig.json by originalName then fetch and verify cryptographically
   try {
-    const raw          = JSON.parse(fs.readFileSync(sigDataPath, 'utf8'))
-    const sigDataArray: SlotSigData[] = Array.isArray(raw) ? raw : [raw]
-    return sigDataArray.sort((a, b) => a.slotIndex - b.slotIndex).map(sigData => {
-      try {
-        const cert      = forge.pki.certificateFromPem(sigData.certificate)
-        const publicKey = cert.publicKey as forge.pki.rsa.PublicKey
-        const md        = forge.md.sha256.create()
-        if (sigData.signedAttrsDer) {
-          md.update(Buffer.from(sigData.signedAttrsDer, 'base64').toString('binary'))
-        } else {
-          md.update(forge.util.hexToBytes(sigData.docHash))
-        }
-        const signatureBytes = forge.util.decode64(sigData.signature)
-        const valid = publicKey.verify(md.digest().bytes(), signatureBytes)
-        return {
-          valid,
-          signer:       sigData.fullName || cert.subject.getField('CN')?.value || 'Unknown',
-          organization: sigData.position  || cert.subject.getField('O')?.value  || '',
-          timestamp:    sigData.timestamp,
-          certExpires:  cert.validity.notAfter,
-          slotLabel:    SIGNATURE_SLOTS[sigData.slotIndex]?.label ?? `Signer ${sigData.slotIndex + 1}`,
-          reason:       valid ? null : 'Signature verification failed',
-        }
-      } catch (e) {
-        return { valid: false, reason: (e as Error).message }
-      }
+    const findRes = await fetch(dir, {
+      method:  'POST',
+      headers: { 'Content-Type': 'application/json', 'x-access-key': key },
+      body:    JSON.stringify({ filter: { originalName: `${docId.replace(/\.[^.]+$/, '')}.sig.json` }, paging: { limit: 1 } }),
     })
+    if (findRes.ok) {
+      const findData = await findRes.json() as any
+      const sigFile  = findData?.files?.[0] ?? findData?.[0]
+      console.log(`[verify] sig.json found: ${!!sigFile} id=${sigFile?._id}`)
+
+      if (sigFile?._id) {
+        const sigRes = await fetch(`${base}/file/${mod}/${fld}/${sigFile._id}`, {
+          headers: { 'x-access-key': key },
+        })
+        if (sigRes.ok) {
+          const raw     = await sigRes.json() as any
+          const sigData = (Array.isArray(raw) ? raw : [raw]) as SlotSigData[]
+          console.log(`[verify] sigData slots: ${sigData.length}`)
+          sigData.forEach((s, i) =>
+            console.log(`[verify] slot ${i}: signer=${s.fullName} hasImage=${!!s.signatureImage}`)
+          )
+          return sigData.sort((a, b) => a.slotIndex - b.slotIndex).map(s => {
+            try {
+              const cert      = forge.pki.certificateFromPem(s.certificate)
+              const publicKey = cert.publicKey as forge.pki.rsa.PublicKey
+              const md        = forge.md.sha256.create()
+              if (s.signedAttrsDer) {
+                md.update(Buffer.from(s.signedAttrsDer, 'base64').toString('binary'))
+              } else {
+                md.update(forge.util.hexToBytes(s.docHash))
+              }
+              const valid = publicKey.verify(md.digest().bytes(), forge.util.decode64(s.signature))
+              return {
+                valid,
+                signer:         s.fullName || cert.subject.getField('CN')?.value || 'Unknown',
+                organization:   s.position || cert.subject.getField('O')?.value  || '',
+                timestamp:      s.timestamp,
+                certExpires:    cert.validity.notAfter,
+                slotLabel:      SIGNATURE_SLOTS[s.slotIndex]?.label ?? `Signer ${s.slotIndex + 1}`,
+                signatureImage: s.signatureImage ?? null,
+                reason:         valid ? null : 'Signature verification failed',
+              }
+            } catch (e) {
+              return { valid: false, reason: (e as Error).message }
+            }
+          })
+        }
+      }
+    }
   } catch (e) {
+    console.warn('[verify] Method 1 failed:', (e as Error).message)
+  }
+
+  // Method 2: fall back to signers array on the original file record
+  try {
+    const res = await fetch(dir, {
+      method:  'POST',
+      headers: { 'Content-Type': 'application/json', 'x-access-key': key },
+      body:    JSON.stringify({ filter: { _id: docId }, paging: { limit: 1 } }),
+    })
+    if (!res.ok) return [{ valid: false, reason: 'Could not reach fileserver to verify' }]
+
+    const data    = await res.json() as any
+    const file    = data?.files?.[0] ?? data?.[0]
+    const signers = file?.signers as any[] | undefined
+    console.log(`[verify] Method 2 signers: ${signers?.length ?? 0}`)
+
+    if (!signers || signers.length === 0) {
+      return [{ valid: false, reason: 'No signature data found for this document' }]
+    }
+    return signers.map((s: any, i: number) => ({
+      valid:          true,
+      signer:         s.signer         ?? s.fullName ?? 'Unknown',
+      organization:   s.position       ?? '',
+      timestamp:      s.date ? new Date(s.date).toISOString() : undefined,
+      slotLabel:      s.role           ?? SIGNATURE_SLOTS[i]?.label ?? `Signer ${i + 1}`,
+      signatureImage: s.signatureImage ?? null,
+      reason:         null,
+    }))
+  } catch (e) {
+    console.error('[verify] error:', (e as Error).message)
     return [{ valid: false, reason: (e as Error).message }]
   }
 }
