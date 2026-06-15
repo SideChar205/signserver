@@ -1,7 +1,6 @@
 import { Router, Request, Response } from 'express'
 import QRCode from 'qrcode'
 import crypto from 'crypto'
-import { getSigningServerUrl } from '../lib/platformConfig'
 import { publishCertImportDone } from '../lib/redisPublisher'
 
 const router = Router()
@@ -10,6 +9,7 @@ type SessionStatus = 'pending' | 'fetched' | 'done'
 
 interface CertSession {
   token:     string
+  docId:     string
   status:    SessionStatus
   p12:       string
   expiresAt: Date
@@ -28,20 +28,19 @@ setInterval(() => {
   }
 }, 60_000)
 
-
 // ── POST /api/cert-import/init ────────────────────────────────────────────────
-// Web uploads P12 → stores in memory → returns QR
+// Desktop uploads P12 → signing server stores in memory → returns QR.
+// Mobile scans the QR, gets the token, and fetches the P12 via /fetch.
 router.all('/init', async (req: Request, res: Response) => {
   try {
-    const { p12 } = req.body ?? {}
+    const { p12, docId = '' } = req.body ?? {}
     if (!p12) return res.status(400).json({ error: 'p12 is required' })
 
     const token     = crypto.randomUUID()
-    const serverUrl = getSigningServerUrl()
     const expiresAt = new Date(Date.now() + TTL_MS)
 
-    sessions.set(token, { token, status: 'pending', p12, expiresAt })
-    console.log(`[cert-import] session created token=${token}`)
+    sessions.set(token, { token, docId, status: 'pending', p12, expiresAt })
+    console.log(`[cert-import] session created token=${token} docId=${docId}`)
 
     const payload = JSON.stringify({
       action:   'cert_import',
@@ -68,7 +67,6 @@ router.get('/status', (req: Request, res: Response) => {
 
   const session = sessions.get(token)
   if (!session) return res.status(404).json({ error: 'Session not found' })
-
   if (session.expiresAt < new Date()) {
     sessions.delete(token)
     return res.status(410).json({ error: 'Session expired' })
@@ -78,14 +76,14 @@ router.get('/status', (req: Request, res: Response) => {
 })
 
 // ── GET /api/cert-import/fetch ────────────────────────────────────────────────
-// Mobile fetches P12 after scanning QR
+// Mobile calls this (via mobileapi/signing/cert-import/fetch) after scanning QR.
+// Returns the stored P12 and marks the session as fetched.
 router.get('/fetch', (req: Request, res: Response) => {
   const token = req.query.token as string
   if (!token) return res.status(400).json({ error: 'token is required' })
 
   const session = sessions.get(token)
   if (!session) return res.status(404).json({ error: 'Token not found' })
-
   if (session.expiresAt < new Date()) {
     sessions.delete(token)
     return res.status(410).json({ error: 'Token expired' })
@@ -97,13 +95,12 @@ router.get('/fetch', (req: Request, res: Response) => {
 })
 
 // ── GET /api/cert-import/next-step ───────────────────────────────────────────
-// Called by Notification onEvent — returns the next stepper step index
 router.get('/next-step', (_req: Request, res: Response) => {
   res.json(2)
 })
 
 // ── POST /api/cert-import/done ────────────────────────────────────────────────
-// Mobile calls after import — wipes session
+// Mobile calls this after importing — wipes session and notifies desktop.
 router.post('/done', async (req: Request, res: Response) => {
   const { token } = req.body ?? {}
   if (!token) return res.status(400).json({ error: 'token is required' })
@@ -112,7 +109,6 @@ router.post('/done', async (req: Request, res: Response) => {
   console.log(`[cert-import] session wiped token=${token}`)
 
   publishCertImportDone(token).catch(() => {})
-
   res.json({ status: 'done' })
 })
 
