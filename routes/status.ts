@@ -1,46 +1,20 @@
 import { Router, Request, Response } from 'express'
-import fs from 'fs'
-import path from 'path'
 import { SIGNATURE_SLOTS } from '../lib/pdfSigner'
+import { fetchDocumentSigdata } from '../lib/platformConfig'
 
-const router   = Router()
-const PDFS_DIR = process.env.PDFS_DIR || path.join(process.cwd(), 'pdfs')
+const router = Router()
 
-router.all('/', (req: Request, res: Response) => {
+router.all('/', async (req: Request, res: Response) => {
   const docId = (req.query.docId ?? req.body?.docId ?? req.query._id ?? req.body?._id) as string | undefined
   if (!docId) return res.status(400).json({ error: 'docId required' })
 
-  const safeId = docId.replace(/[^a-zA-Z0-9_.\-]/g, '')
-  const sigDataPath = path.join(PDFS_DIR, 'signed', `${safeId}.sig.json`)
-  console.log(`[status] Checking status for docId: ${docId}, safeId: ${safeId}, sigDataPath: ${sigDataPath}`)
+  console.log(`[status] checking docId: ${docId}`)
 
-  let signed = false
-  if (fs.existsSync(sigDataPath)) {
-    try {
-      const raw = JSON.parse(fs.readFileSync(sigDataPath, 'utf8'))
-      signed = Array.isArray(raw) && raw.length >= SIGNATURE_SLOTS.length
-    } catch { /* treat as unsigned */ }
-  }
-  console.log(`[status] docId: ${docId}, signed: ${signed}`)
+  const sigdata = await fetchDocumentSigdata(docId)
+  const signed  = Array.isArray(sigdata) && sigdata.length >= SIGNATURE_SLOTS.length
+
+  console.log(`[status] docId: ${docId}, sigdata slots: ${sigdata?.length ?? 0}, signed: ${signed}`)
   res.json({ signed })
 })
-
-// router.get('/', (req: Request, res: Response) => {
-//   const docId = req.query.docId as string | undefined
-//   if (!docId) return res.status(400).json({ error: 'docId required' })
-
-//   const safeId      = docId.replace(/[^a-zA-Z0-9_-]/g, '')
-//   const sigDataPath = path.join(PDFS_DIR, 'signed', `${safeId}.sig.json`)
-
-//   let signed = false
-//   if (fs.existsSync(sigDataPath)) {
-//     try {
-//       const raw = JSON.parse(fs.readFileSync(sigDataPath, 'utf8'))
-//       signed = Array.isArray(raw) && raw.length >= SIGNATURE_SLOTS.length
-//     } catch { /* treat as unsigned */ }
-//   }
-
-//   res.json({ signed })
-// })
 
 export default router

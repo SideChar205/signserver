@@ -14,7 +14,7 @@ const PDFS_DIR = path.join(os.tmpdir(), 'dsign-temp');
 const PLATFORM_SERVER_URI = process.env.PLATFORM_SERVER_URI || "";
 const PLATFORM_ACCESS_KEY = process.env.PLATFORM_ACCESS_KEY || "";
 
-async function updateSignedRecordInDb(docId: string, signers: any[]): Promise<void> {
+async function updateSignedRecordInDb(docId: string, signers: any[], sigdata: any[]): Promise<void> {
   if (!PLATFORM_SERVER_URI) {
     console.warn("[sign] PLATFORM_SERVER_URI not set — skipping DB update");
     return;
@@ -40,7 +40,7 @@ async function updateSignedRecordInDb(docId: string, signers: any[]): Promise<vo
       body: JSON.stringify({
         schemaname: getFiledb(),
         filter: { _id: docId },
-        data: { status: "signed", signers },
+        data: { status: "signed", signers, sigdata },
       }),
     });
     console.log(`[sign] DB update response: ${res.status}`);
@@ -54,15 +54,13 @@ async function updateSignedRecordInDb(docId: string, signers: any[]): Promise<vo
 }
 
 async function notifyUploadServer(docId: string): Promise<void> {
-  const sigDataPath = path.join(PDFS_DIR, `${docId}.sig.json`);
   const signedPdfPath = path.join(PDFS_DIR, `${docId}.pdf`);
 
   console.log("[notifyUploadServer] PDFS_DIR:", PDFS_DIR);
-  console.log("[notifyUploadServer] sigDataPath:", sigDataPath, "exists:", fs.existsSync(sigDataPath));
   console.log("[notifyUploadServer] signedPdfPath:", signedPdfPath, "exists:", fs.existsSync(signedPdfPath));
 
-  if (!fs.existsSync(sigDataPath) || !fs.existsSync(signedPdfPath)) {
-    console.warn("[notifyUploadServer] missing files — skipping upload");
+  if (!fs.existsSync(signedPdfPath)) {
+    console.warn("[notifyUploadServer] missing signed PDF — skipping upload");
     return;
   }
 
@@ -101,45 +99,8 @@ async function notifyUploadServer(docId: string): Promise<void> {
   });
   console.log("[notifyUploadServer] PATCH status:", patchRes.status);
 
-  const raw = JSON.parse(fs.readFileSync(sigDataPath, "utf8"));
-  const sigDataArray = Array.isArray(raw) ? raw : [raw];
-
-  const signers = sigDataArray.map((s: any) => ({
-    signer:         s.fullName,
-    role:           SIGNATURE_SLOTS[s.slotIndex]?.label ?? `Slot ${s.slotIndex}`,
-    date:           s.timestamp.slice(0, 10),
-    position:       s.position,
-    docHash:        s.docHash,
-    signatureImage: s.signatureImage ?? null,
-  }));
-
-  const signersPatchRes = await fetch(patchUrl, {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json", "x-access-key": key },
-    body: JSON.stringify({ signers, status: "signed" }),
-  });
-  console.log("[notifyUploadServer] signers PATCH status:", signersPatchRes.status);
-
-  // Upload sig.json — strip .pdf extension from docId to avoid sanitization issues
-  const sigBaseName = docId.replace(/\.[^.]+$/, '');
-  const sigFileName = `${sigBaseName}.sig.json`;
-  const sigFormData = new FormData();
-  const sigBlob = new Blob([fs.readFileSync(sigDataPath)], { type: "application/json" });
-  sigFormData.append("file", sigBlob, sigFileName);
-  const sigUploadRes = await fetch(`${base}/upload/${mod}/${fld}?name=${sigBaseName}.sig`, {
-    method: "POST",
-    headers: { "x-access-key": key },
-    body: sigFormData,
-  });
-  console.log("[notifyUploadServer] sig.json upload status:", sigUploadRes.status);
-  if (sigUploadRes.ok) {
-    const uploaded = await sigUploadRes.json() as any;
-    console.log("[notifyUploadServer] sig.json uploaded id:", uploaded?._id);
-  }
-
-  // Clean up both local temp files — fileserver is now the source of truth
+  // Clean up local temp file — fileserver is now the source of truth
   try { fs.unlinkSync(signedPdfPath); } catch {}
-  try { fs.unlinkSync(sigDataPath);   } catch {}
 }
 
 const router = Router();
@@ -204,26 +165,27 @@ router.post("/", async (req: Request, res: Response) => {
     }).catch((err: Error) => console.error("[sign] recordSigningDetails failed:", err.message));
 
     const sigDataPath = path.join(PDFS_DIR, "signed", `${session.docId}.sig.json`);
-    const signers = fs.existsSync(sigDataPath)
-      ? (() => {
-          const raw = JSON.parse(fs.readFileSync(sigDataPath, "utf8"));
-          const arr = Array.isArray(raw) ? raw : [raw];
-          return arr.map((s: any) => ({
-            signer:         s.fullName,
-            role:           SIGNATURE_SLOTS[s.slotIndex]?.label ?? `Slot ${s.slotIndex}`,
-            date:           s.timestamp.slice(0, 10),
-            position:       s.position,
-            docHash:        s.docHash,
-            signatureImage: s.signatureImage ?? null,
-          }));
-        })()
-      : [{ signer: signerCN, role: slotLabel, date: timestamp.slice(0, 10), position, docHash: session.docHash }];
+    const rawSigData: any[] = fs.existsSync(sigDataPath)
+      ? (() => { try { const r = JSON.parse(fs.readFileSync(sigDataPath, "utf8")); return Array.isArray(r) ? r : [r]; } catch { return []; } })()
+      : [];
+    const sigdata = rawSigData.length > 0 ? rawSigData : [{
+      slotIndex: session.slotIndex, fullName: signerCN, position: position ?? "",
+      docHash: session.docHash, timestamp, certificate, signature,
+    }];
+    const signers = sigdata.map((s: any) => ({
+      signer:         s.fullName,
+      role:           SIGNATURE_SLOTS[s.slotIndex]?.label ?? `Slot ${s.slotIndex}`,
+      date:           s.timestamp.slice(0, 10),
+      position:       s.position,
+      docHash:        s.docHash,
+      signatureImage: s.signatureImage ?? null,
+    }));
 
     // Wait for both file upload AND DB status update before notifying platform-web.
     // This ensures mongo/read returns status="signed" when the page re-fetches.
     Promise.all([
       notifyUploadServer(session.docId),
-      updateSignedRecordInDb(session.docId, signers),
+      updateSignedRecordInDb(session.docId, signers, sigdata),
     ])
       .then(() => publishSigningComplete(session.docId))
       .catch((err: Error) => console.error("[sign] upload/notify failed:", err.message));

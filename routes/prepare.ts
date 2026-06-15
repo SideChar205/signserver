@@ -1,15 +1,12 @@
 import { Router, Request, Response } from 'express'
 import QRCode from 'qrcode'
-import fs from 'fs'
-import path from 'path'
 import { createSession } from '../lib/sessions'
 import { getDocumentHash, SIGNATURE_SLOTS } from '../lib/pdfSigner'
 import { registerDocument } from '../lib/documentStore'
 import { resolveTitle } from '../lib/resolveTitle'
-import { getFileserverUrl, getModule, getFiledb } from '../lib/platformConfig'
+import { fetchDocumentSigdata, getFileserverUrl, getModule, getFiledb } from '../lib/platformConfig'
 
-const router   = Router()
-const PDFS_DIR = process.env.PDFS_DIR || path.join(process.cwd(), 'pdfs')
+const router = Router()
 
 router.all('/', async (req: Request, res: Response) => {
   const docId   = (req.query.docId   ?? req.body?.docId)   as string | undefined
@@ -39,16 +36,12 @@ router.all('/', async (req: Request, res: Response) => {
 
     await registerDocument(docId, pdfTitle)
 
-    const sigDataPath = path.join(PDFS_DIR, 'signed', `${docId}.sig.json`)
-    let signedSlotIndices: number[] = []
-    if (fs.existsSync(sigDataPath)) {
-      try {
-        const raw = JSON.parse(fs.readFileSync(sigDataPath, 'utf8'))
-        if (Array.isArray(raw)) signedSlotIndices = raw.map((s: any) => s.slotIndex)
-        console.log(`[prepare] already signed slots = ${JSON.stringify(signedSlotIndices)}`)
-      } catch { /* ignore */ }
+    const sigdata = await fetchDocumentSigdata(docId)
+    const signedSlotIndices: number[] = Array.isArray(sigdata) ? sigdata.map((s: any) => s.slotIndex) : []
+    if (signedSlotIndices.length > 0) {
+      console.log(`[prepare] already signed slots = ${JSON.stringify(signedSlotIndices)}`)
     } else {
-      console.log(`[prepare] no sig.json found — document not yet signed`)
+      console.log(`[prepare] no sigdata in DB — document not yet signed`)
     }
 
     const nextSlotIndex = SIGNATURE_SLOTS.findIndex((_, i) => !signedSlotIndices.includes(i))

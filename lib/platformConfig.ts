@@ -90,6 +90,29 @@ interface SigningServerConf {
   module?: string;
 }
 
+export async function fetchDocumentSigdata(docId: string): Promise<any[] | null> {
+  const base = process.env.PLATFORM_SERVER_URI ?? "";
+  const key  = process.env.PLATFORM_ACCESS_KEY ?? "";
+  if (!base) return null;
+  try {
+    const action     = `${getModule()}/mongo/read`;
+    const resolveRes = await fetch(`${base}/server/apis/${action}`, { headers: { "x-access-key": key } });
+    if (!resolveRes.ok) return null;
+    const { url, method } = (await resolveRes.json()) as { url: string; method?: string };
+    if (!url) return null;
+    const res = await fetch(url, {
+      method: (method ?? "POST").toUpperCase(),
+      headers: { "Content-Type": "application/json", "x-access-key": key },
+      body: JSON.stringify({ schemaname: getFiledb(), filter: { _id: docId }, projection: { sigdata: 1 } }),
+    });
+    if (!res.ok) return null;
+    const doc = await res.json();
+    return doc?.sigdata ?? null;
+  } catch {
+    return null;
+  }
+}
+
 export async function loadPlatformConfig(): Promise<void> {
   const base = process.env.PLATFORM_SERVER_URI ?? "";
   if (!base) {
