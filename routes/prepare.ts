@@ -28,7 +28,6 @@ router.all('/', async (req: Request, res: Response) => {
     console.log(`[prepare] module     = ${module}`)
     console.log(`[prepare] filedb     = ${filedb}`)
     console.log(`[prepare] source PDF = ${base}/file/${module}/${filedb}/${docId}`)
-    console.log(`[prepare] PDFS_DIR   = ${PDFS_DIR}`)
 
     console.log(`[prepare] resolving title...`)
     const pdfTitle = await resolveTitle(docId)
