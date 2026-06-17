@@ -165,17 +165,20 @@ function buildAppearanceStream(params: {
   hasImage?: boolean
 }): string {
   const { signerCN, rectWidth, rectHeight, hasImage } = params
+  const PAD = 4
 
-  const PAD     = 4
+  // Unsigned — transparent, no visible content, just a clickable area
+  if (!signerCN.trim()) {
+    return 'q Q'
+  }
+
+  // Signed appearance
   const DIVIDER = rectWidth * 0.36
   const TEXT_X  = DIVIDER + PAD
 
   const ops: string[] = ['q']
   ops.push(`1 1 1 rg 0 0 ${rectWidth} ${rectHeight} re f`)
-  // Debug border — remove once signature area is confirmed clickable in Acrobat
-  ops.push(`0.13 0.38 0.73 RG 1.5 w 0.75 0.75 ${rectWidth - 1.5} ${rectHeight - 1.5} re S`)
 
-  // Right column: "Digitally / signed by" + name parts, centred vertically
   const nameParts  = signerCN.trim().split(/\s+/)
   const LINE_H     = 7.5
   const totalLines = 2 + nameParts.length
@@ -199,7 +202,6 @@ function buildAppearanceStream(params: {
   }
   ops.push('ET')
 
-  // Left column: image centred with text block
   if (hasImage) {
     const imgH = Math.min(blockH + LINE_H, rectHeight - PAD * 2)
     const imgW = DIVIDER - PAD * 2
@@ -328,8 +330,6 @@ async function addSignatureFieldAllPages(
       F:       PDFNumber.of(4),
       Parent:  fieldRef,
       AP:      context.obj({ N: xObjectRef }),
-      BS:      context.obj({ W: PDFNumber.of(2), S: PDFName.of('S') }),
-      BC:      context.obj([PDFNumber.of(0.13), PDFNumber.of(0.38), PDFNumber.of(0.73)]),
       P:       page.ref,
     }) as PDFDict
     const widgetRef = context.register(widgetDict)
@@ -596,11 +596,14 @@ export async function embedSignature(
     for (const page of pages) drawNamePlate(page, slotDef, cn, displayPos, { helvetica, bold })
   }
 
-  // Unsigned widgets for remaining slots
+  // Unsigned widgets for remaining slots — reuse last signed appearance so they look identical
   const signedSlotIndices = new Set(sorted.map(s => s.slotIndex))
+  const lastSigned = sorted[sorted.length - 1]
+  const lastCn     = lastSigned ? extractSignerInfo(lastSigned.certificate, lastSigned.fullName).signerName : ''
+  const lastImg    = lastSigned?.signatureImage ?? null
   for (const slot of SIGNATURE_SLOTS) {
     if (!signedSlotIndices.has(slot.slotIndex))
-      await addSignatureFieldAllPages(pdfDoc, slot, '', `Sig_${slot.slotIndex}`, null)
+      await addSignatureFieldAllPages(pdfDoc, slot, lastCn, `Sig_${slot.slotIndex}`, lastImg)
   }
 
   let buf: Buffer = Buffer.from(await pdfDoc.save({ useObjectStreams: false }))
@@ -690,11 +693,14 @@ export async function preparePdfForClientSigning(
     for (const page of pages) drawNamePlate(page, slotDef, cn, displayPos, { helvetica, bold })
   }
 
-  // Unsigned widgets for remaining slots
+  // Unsigned widgets for remaining slots — reuse last signed appearance
   const signedSlotIndices2 = new Set(sorted.map(s => s.slotIndex))
+  const lastSigned2 = sorted[sorted.length - 1]
+  const lastCn2     = lastSigned2 ? extractSignerInfo(lastSigned2.certificate, lastSigned2.fullName).signerName : ''
+  const lastImg2    = lastSigned2?.signatureImage ?? null
   for (const slot of SIGNATURE_SLOTS) {
     if (!signedSlotIndices2.has(slot.slotIndex))
-      await addSignatureFieldAllPages(pdfDoc, slot, '', `Sig_${slot.slotIndex}`, null)
+      await addSignatureFieldAllPages(pdfDoc, slot, lastCn2, `Sig_${slot.slotIndex}`, lastImg2)
   }
 
   let buf: Buffer = Buffer.from(await pdfDoc.save({ useObjectStreams: false }))
