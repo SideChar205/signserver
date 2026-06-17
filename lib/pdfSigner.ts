@@ -39,7 +39,8 @@ export interface SignatureSlot {
 }
 
 export const SIGNATURE_SLOTS: SignatureSlot[] = [
-  { slotIndex: 0, label: 'Approved by:', x: 430, y: 82, width: 125, height: 52 },
+  // { slotIndex: 0, label: 'Approved by:', x: 430, y: 82, width: 125, height: 52 },
+  { slotIndex: 1, label: 'Noted by:',    x: 295, y: 82, width: 125, height: 52 },
 ]
 
 export const TOTAL_SLOTS = SIGNATURE_SLOTS.length
@@ -68,7 +69,7 @@ interface SlotSigData {
 // BYTE_RANGE_PLACEHOLDER — must match node-signpdf's literal exactly
 // ---------------------------------------------------------------------------
 const BYTE_RANGE_PLACEHOLDER =
-  `/ByteRange [//////////////////// //////////////////// //////////////////// ////////////////////]`
+  `/ByteRange [/**********  /**********  /**********  /**********]`
 
 // ---------------------------------------------------------------------------
 // Low-level PDF helpers (used only for the incremental SigValue append)
@@ -171,6 +172,8 @@ function buildAppearanceStream(params: {
 
   const ops: string[] = ['q']
   ops.push(`1 1 1 rg 0 0 ${rectWidth} ${rectHeight} re f`)
+  // Debug border — remove once signature area is confirmed clickable in Acrobat
+  ops.push(`0.13 0.38 0.73 RG 1.5 w 0.75 0.75 ${rectWidth - 1.5} ${rectHeight - 1.5} re S`)
 
   // Right column: "Digitally / signed by" + name parts, centred vertically
   const nameParts  = signerCN.trim().split(/\s+/)
@@ -325,6 +328,8 @@ async function addSignatureFieldAllPages(
       F:       PDFNumber.of(4),
       Parent:  fieldRef,
       AP:      context.obj({ N: xObjectRef }),
+      BS:      context.obj({ W: PDFNumber.of(2), S: PDFName.of('S') }),
+      BC:      context.obj([PDFNumber.of(0.13), PDFNumber.of(0.38), PDFNumber.of(0.73)]),
       P:       page.ref,
     }) as PDFDict
     const widgetRef = context.register(widgetDict)
@@ -387,8 +392,12 @@ function appendSignatureValue(
   const entries: { objNum: number; offset: number }[] = []
 
   function emit(objNum: number, body: string): void {
-    const s = `\n${objNum} 0 obj\n${body}\nendobj\n`
+    // Newline separator before the object (not counted in xref offset)
+    chunks.push(Buffer.from('\n', 'latin1'))
+    offset += 1
+    // xref entry must point to the start of "{objNum} 0 obj"
     entries.push({ objNum, offset })
+    const s = `${objNum} 0 obj\n${body}\nendobj\n`
     const chunk = Buffer.from(s, 'latin1')
     offset += chunk.length
     chunks.push(chunk)
@@ -420,9 +429,11 @@ function appendSignatureValue(
   emit(widgetObjNum, updatedWidgetDict)
 
   // 3. New xref + trailer
+  chunks.push(Buffer.from('\n', 'latin1'))
+  offset += 1
   const xrefOffset = offset
   const sorted = [...entries].sort((a, b) => a.objNum - b.objNum)
-  let xref = `\nxref\n`
+  let xref = `xref\n`
   for (const { objNum, offset: off } of sorted) {
     xref += `${objNum} 1\n${String(off).padStart(10, '0')} 00000 n \n`
   }
@@ -478,6 +489,55 @@ export async function overlaySignaturePlaceholders(pdfBuffer: Buffer): Promise<B
 }
 
 // ---------------------------------------------------------------------------
+// Public: embed unsigned AcroForm fields into the fileserver PDF so Acrobat
+// shows "Sign Document" before any mobile signing occurs.
+// Called once from prepare.ts when a signing session is created.
+// ---------------------------------------------------------------------------
+export async function embedUnsignedFields(
+  docId: string,
+  module_?: string | null,
+  fileds_?: string | null,
+): Promise<void> {
+  const pdfBytes = await fetchOriginalPdf(docId, module_, fileds_)
+  const pdfDoc   = await PDFDocument.load(pdfBytes)
+
+  for (const slot of SIGNATURE_SLOTS) {
+    await addSignatureFieldAllPages(pdfDoc, slot, '', `Sig_${slot.slotIndex}`, null)
+  }
+
+  const patched = Buffer.from(await pdfDoc.save({ useObjectStreams: false }))
+
+  const base = await getFileserverUrl()
+  const mod  = module_ || getModule()
+  const fld  = fileds_  || getFiledb()
+  const key  = getAccessKey()
+
+  // Resolve original filename
+  let originalName = `${docId}.pdf`
+  try {
+    const metaRes = await fetch(`${base}/dir/${mod}/${fld}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-access-key': key },
+      body: JSON.stringify({ filter: { _id: docId }, paging: { limit: 1 } }),
+    })
+    if (metaRes.ok) {
+      const meta = await metaRes.json() as any
+      originalName = meta?.files?.[0]?.originalName ?? originalName
+    }
+  } catch { /* keep fallback */ }
+
+  const form = new FormData()
+  form.append('file', new Blob([patched], { type: 'application/pdf' }), originalName)
+
+  await fetch(`${base}/file/${mod}/${fld}/${docId}`, {
+    method: 'PATCH',
+    headers: { 'x-access-key': key },
+    body: form as any,
+  })
+  console.log(`[embedUnsignedFields] patched ${docId} with unsigned AcroForm fields`)
+}
+
+// ---------------------------------------------------------------------------
 // Public: server-side sign
 // ---------------------------------------------------------------------------
 export async function embedSignature(
@@ -525,39 +585,34 @@ export async function embedSignature(
   const helvetica = await pdfDoc.embedFont(StandardFonts.Helvetica)
   const bold      = await pdfDoc.embedFont(StandardFonts.HelveticaBold)
 
-  // Interactive widget on EVERY page (all pages clickable, share /V via parent field)
   const fieldObjNums: { slotData: SlotSigData; fieldObjNum: number }[] = []
   for (const sd of sorted) {
     const slotDef = SIGNATURE_SLOTS[sd.slotIndex]
     if (!slotDef) continue
     const { signerName: cn, certPosition } = extractSignerInfo(sd.certificate, sd.fullName)
     const displayPos = sd.position?.trim() || certPosition
-    const fn = await addSignatureFieldAllPages(
-      pdfDoc, slotDef, cn,
-      `Sig_${sd.slotIndex}`, sd.signatureImage,
-    )
+    const fn = await addSignatureFieldAllPages(pdfDoc, slotDef, cn, `Sig_${sd.slotIndex}`, sd.signatureImage)
     fieldObjNums.push({ slotData: sd, fieldObjNum: fn })
+    for (const page of pages) drawNamePlate(page, slotDef, cn, displayPos, { helvetica, bold })
+  }
 
-    // Static name + position drawn below the widget on every page (not clickable)
-    for (const page of pages) {
-      drawNamePlate(page, slotDef, cn, displayPos, { helvetica, bold })
-    }
+  // Unsigned widgets for remaining slots
+  const signedSlotIndices = new Set(sorted.map(s => s.slotIndex))
+  for (const slot of SIGNATURE_SLOTS) {
+    if (!signedSlotIndices.has(slot.slotIndex))
+      await addSignatureFieldAllPages(pdfDoc, slot, '', `Sig_${slot.slotIndex}`, null)
   }
 
   let buf: Buffer = Buffer.from(await pdfDoc.save({ useObjectStreams: false }))
 
-  // Append SigValue + /V for each slot as incremental updates
   for (const { slotData: sd, fieldObjNum } of fieldObjNums) {
     const { signerName: cn, certPosition } = extractSignerInfo(sd.certificate, sd.fullName)
-    const displayPos = sd.position?.trim() || certPosition
-    buf = appendSignatureValue(buf, fieldObjNum, cn, displayPos, sd.timestamp)
+    buf = appendSignatureValue(buf, fieldObjNum, cn, sd.position?.trim() || certPosition, sd.timestamp)
   }
 
-  // Sign with server P12
   const p12Buffer  = fs.readFileSync(path.join(CERTS_DIR, 'signer.p12'))
   const passphrase = process.env.P12_PASSWORD
   if (!passphrase) throw new Error('P12_PASSWORD environment variable is not set')
-
   const signedBuf = SignPdf.sign(buf, p12Buffer, { passphrase })
 
   fs.mkdirSync(PDFS_DIR, { recursive: true })
@@ -624,30 +679,29 @@ export async function preparePdfForClientSigning(
   const helvetica = await pdfDoc.embedFont(StandardFonts.Helvetica)
   const bold      = await pdfDoc.embedFont(StandardFonts.HelveticaBold)
 
-  // Interactive widget on EVERY page (all pages clickable, share /V via parent field)
   const fieldObjNums: { slotData: SlotSigData; fieldObjNum: number }[] = []
   for (const sd of sorted) {
     const slotDef = SIGNATURE_SLOTS[sd.slotIndex]
     if (!slotDef) continue
     const { signerName: cn, certPosition } = extractSignerInfo(sd.certificate, sd.fullName)
     const displayPos = sd.position?.trim() || certPosition
-    const fn = await addSignatureFieldAllPages(
-      pdfDoc, slotDef, cn,
-      `Sig_${sd.slotIndex}`, sd.signatureImage,
-    )
+    const fn = await addSignatureFieldAllPages(pdfDoc, slotDef, cn, `Sig_${sd.slotIndex}`, sd.signatureImage)
     fieldObjNums.push({ slotData: sd, fieldObjNum: fn })
+    for (const page of pages) drawNamePlate(page, slotDef, cn, displayPos, { helvetica, bold })
+  }
 
-    for (const page of pages) {
-      drawNamePlate(page, slotDef, cn, displayPos, { helvetica, bold })
-    }
+  // Unsigned widgets for remaining slots
+  const signedSlotIndices2 = new Set(sorted.map(s => s.slotIndex))
+  for (const slot of SIGNATURE_SLOTS) {
+    if (!signedSlotIndices2.has(slot.slotIndex))
+      await addSignatureFieldAllPages(pdfDoc, slot, '', `Sig_${slot.slotIndex}`, null)
   }
 
   let buf: Buffer = Buffer.from(await pdfDoc.save({ useObjectStreams: false }))
 
   for (const { slotData: sd, fieldObjNum } of fieldObjNums) {
     const { signerName: cn, certPosition } = extractSignerInfo(sd.certificate, sd.fullName)
-    const displayPos = sd.position?.trim() || certPosition
-    buf = appendSignatureValue(buf, fieldObjNum, cn, displayPos, sd.timestamp)
+    buf = appendSignatureValue(buf, fieldObjNum, cn, sd.position?.trim() || certPosition, sd.timestamp)
   }
 
   // Locate ByteRange placeholder and compute actual byte ranges

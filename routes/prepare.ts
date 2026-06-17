@@ -64,7 +64,7 @@ router.all('/', async (req: Request, res: Response) => {
     const qrCodeDataUrl = await QRCode.toDataURL(payload, { width: 300, margin: 2, errorCorrectionLevel: 'M' })
     console.log(`[prepare] QR code generated ✓`)
 
-    const expiresIn = 600
+    const expiresIn = 120
     const expiresAt = new Date(Date.now() + expiresIn * 1000).toISOString()
     res.json({
       qrCode: qrCodeDataUrl, token, docHash, expiresIn, expiresAt,

@@ -56,7 +56,7 @@ export function createSession(
 export function getSession(token: string): Session | null {
   const s = sessions.get(token)
   if (!s) return null
-  if (Date.now() - s.createdAt > 600_000) {
+  if (Date.now() - s.createdAt > 120_000) {
     sessions.delete(token)
     return null
   }
